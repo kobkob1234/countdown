@@ -27,11 +27,19 @@ export function initMobileNav() {
       item.addEventListener('click', () => {
         const view = item.dataset.view;
 
+        if (view === 'more') {
+          document.getElementById('mobileMoreDialog')?.showModal();
+          return;
+        }
+
         // Update active state
         navItems.forEach(i => i.classList.remove('active'));
         item.classList.add('active');
 
-        // Prefer the app's canonical view switcher (keeps tickers + state consistent)
+        // Prefer the app's canonical view switcher (keeps tickers + state consistent).
+        // During an authenticated cold start the mobile shell can become interactive
+        // a fraction before main.js exposes showView, so retain a header-button
+        // fallback instead of silently ignoring the first navigation tap.
         if (typeof window.showView === 'function') {
           if (view === 'calendar') {
             window.showView('countdown');
@@ -42,6 +50,15 @@ export function initMobileNav() {
           }
           return;
         }
+
+        const headerButtonByView = {
+          countdown: 'toggleCountdown',
+          tasks: 'toggleTasks',
+          pomodoro: 'togglePomodoro',
+          planner: 'togglePlanner'
+        };
+        const headerButton = document.getElementById(headerButtonByView[view]);
+        if (headerButton) headerButton.click();
       });
     });
 
@@ -73,6 +90,27 @@ export function initMobileNav() {
     };
 
     syncWithHeader();
+
+    const moreDialog = document.getElementById('mobileMoreDialog');
+    document.getElementById('closeMobileMoreBtn')?.addEventListener('click', () => moreDialog?.close());
+    moreDialog?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-more-action]');
+      if (!button) return;
+      const action = button.dataset.moreAction;
+      moreDialog.close();
+      if (action === 'exam') window.showView?.('exam');
+      if (action === 'calendar') {
+        window.showView?.('countdown');
+        document.getElementById('toggleSidebar')?.click();
+      }
+      if (action === 'settings') {
+        window.showView?.('countdown');
+        document.getElementById('countdownSettingsBtn')?.click();
+      }
+      if (action === 'profile') document.getElementById('userBtn')?.click();
+      if (action === 'sync') document.getElementById('calendarSyncBtn')?.click();
+      if (action === 'health') document.getElementById('notificationHealthBtn')?.click();
+    });
 
     // Mobile Task Sidebar Handler
     const taskSidebar = document.getElementById('taskSidebar');

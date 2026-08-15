@@ -14,11 +14,21 @@ import {
     onChildAdded,
     onChildChanged,
     onChildRemoved,
+    update,
     goOnline,
     goOffline
 } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+import {
+    browserLocalPersistence,
+    getAuth,
+    onAuthStateChanged,
+    setPersistence,
+    signInWithCustomToken,
+    signOut
+} from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
+import { apiUrl } from './runtime-config.js?v=71';
 
-import { AppState } from './state.js';
+import { AppState } from './state.js?v=71';
 
 // Firebase configuration
 const firebaseConfig = {
@@ -34,6 +44,7 @@ const firebaseConfig = {
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
 export const db = getDatabase(app);
+export const auth = getAuth(app);
 
 // Store in AppState for global access
 AppState.db = db;
@@ -49,9 +60,37 @@ export {
     onChildAdded,
     onChildChanged,
     onChildRemoved,
+    update,
     goOnline,
     goOffline
 };
+
+export async function authenticateProfile(username) {
+    await setPersistence(auth, browserLocalPersistence);
+    if (auth.currentUser?.uid === username) return auth.currentUser;
+
+    const response = await fetch(apiUrl('/api/session'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username })
+    });
+    if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || 'Profile sign-in failed');
+    }
+
+    const { customToken } = await response.json();
+    const credential = await signInWithCustomToken(auth, customToken);
+    return credential.user;
+}
+
+export function observeAuth(callback) {
+    return onAuthStateChanged(auth, callback);
+}
+
+export async function signOutProfile() {
+    await signOut(auth);
+}
 
 // Helper to get database reference
 export function getDbRef(path) {

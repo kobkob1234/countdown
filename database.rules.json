@@ -1,0 +1,77 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "events": {
+      ".read": "auth != null && auth.token.profile == true",
+      ".write": "auth != null && auth.token.profile == true",
+      "$eventId": {
+        ".validate": "!newData.exists() || (newData.hasChildren(['name']) && newData.child('name').isString())"
+      }
+    },
+    "users": {
+      "$uid": {
+        "tasks": {
+          ".read": "auth != null && auth.uid == $uid && auth.token.profile == true",
+          ".write": "auth != null && auth.uid == $uid && auth.token.profile == true"
+        },
+        "subjects": {
+          ".read": "auth != null && auth.uid == $uid && auth.token.profile == true",
+          ".write": "auth != null && auth.uid == $uid && auth.token.profile == true"
+        },
+        "plannerBlocks": {
+          ".read": "auth != null && auth.uid == $uid && auth.token.profile == true",
+          ".write": "auth != null && auth.uid == $uid && auth.token.profile == true"
+        },
+        "examMode": {
+          ".read": "auth != null && auth.uid == $uid && auth.token.profile == true",
+          ".write": "auth != null && auth.uid == $uid && auth.token.profile == true"
+        },
+        "examPlans": {
+          ".read": "auth != null && auth.uid == $uid && auth.token.profile == true",
+          ".write": "auth != null && auth.uid == $uid && auth.token.profile == true"
+        },
+        "settings": {
+          ".read": "auth != null && auth.uid == $uid && auth.token.profile == true",
+          ".write": "auth != null && auth.uid == $uid && auth.token.profile == true"
+        },
+        "pushSubscriptions": {
+          ".read": "auth != null && auth.uid == $uid && auth.token.profile == true",
+          ".write": "auth != null && auth.uid == $uid && auth.token.profile == true"
+        },
+        "fcmTokens": { ".read": false, ".write": false },
+        "pushSent": { ".read": false, ".write": false },
+        "pushSentGlobal": { ".read": false, ".write": false },
+        "deliveryAttempts": { ".read": false, ".write": false },
+        "notificationActionTokens": { ".read": false, ".write": false },
+        "remindAgainTokens": { ".read": false, ".write": false },
+        "remindAgainQueue": { ".read": false, ".write": false },
+        "snoozeQueue": { ".read": false, ".write": false },
+        "$other": { ".read": false, ".write": false }
+      }
+    },
+    "sharedSubjects": {
+      "$subjectId": {
+        ".read": "auth != null && auth.token.profile == true && (data.child('owner').val() == auth.uid || data.child('members').child(auth.uid).exists())",
+        ".write": "auth != null && auth.token.profile == true && ((data.exists() && data.child('owner').val() == auth.uid && newData.child('owner').val() == auth.uid) || (!data.exists() && newData.child('owner').val() == auth.uid && newData.child('members').child(auth.uid).exists()))",
+        "tasks": {
+          "$taskId": {
+            ".write": "auth != null && auth.token.profile == true && (root.child('sharedSubjects').child($subjectId).child('owner').val() == auth.uid || root.child('sharedSubjects').child($subjectId).child('members').child(auth.uid).exists())"
+          }
+        }
+      }
+    },
+    "operations": {
+      ".read": false,
+      ".write": false
+    },
+    "migrations": {
+      ".read": false,
+      ".write": false
+    },
+    "legacyBackup": {
+      ".read": false,
+      ".write": false
+    }
+  }
+}

@@ -1,62 +1,102 @@
-// ============================================
-// User Authentication Module
-// ============================================
+import { AppState, $ } from './state.js?v=71';
+import { authenticateProfile, signOutProfile } from './firebase-config.js?v=71';
 
-import { AppState, $ } from './state.js';
+let authPromise = null;
 
-// Function to sanitize username (remove special chars)
-export const cleanUsername = (name) => {
-    return (name || '').trim().toLowerCase().replaceAll(/[^a-z0-9_-]/g, '');
-};
+export const cleanUsername = (name) => String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '');
 
-// Initialize authentication - returns currentUser string
-export function initAuth() {
-    let currentUser = localStorage.getItem('countdown_username');
-
-    // Login Process
-    if (!currentUser) {
-        const input = prompt("👋 Welcome! \nEnter a username to access your private tasks:\n(e.g., 'john123', 'sarah_work')");
-        currentUser = cleanUsername(input);
-
-        if (!currentUser) {
-            currentUser = 'guest_' + Math.floor(Math.random() * 1000);
-            alert("No name entered. You are logged in as: " + currentUser);
-        }
-        localStorage.setItem('countdown_username', currentUser);
+function getProfileDialog() {
+    const dialog = $('profileDialog');
+    const form = $('profileForm');
+    const input = $('profileUsername');
+    const error = $('profileError');
+    if (!dialog || !form || !input || !error) {
+        throw new Error('Profile dialog is missing from the page');
     }
-
-    // Store in AppState
-    AppState.currentUser = currentUser;
-
-    // Update UI + switch user handler
-    const userBtn = $('userBtn');
-    if (userBtn) {
-        userBtn.textContent = `👤 ${currentUser}`;
-
-        userBtn.onclick = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            // Use timeout to prevent instant dismissal issues on mobile
-            setTimeout(() => {
-                const switchUser = confirm(`You are logged in as "${currentUser}".\n\nDo you want to switch users?`);
-                if (switchUser) {
-                    localStorage.removeItem('countdown_username');
-                    location.reload();
-                }
-            }, 50);
-        };
-    }
-
-    return currentUser;
+    return { dialog, form, input, error };
 }
 
-// Get current user (for use after init)
+function requestUsername(previousUsername = '', errorMessage = '') {
+    const { dialog, form, input, error } = getProfileDialog();
+    input.value = previousUsername;
+    error.textContent = errorMessage;
+    if (!dialog.open) dialog.showModal();
+    dialog.addEventListener('cancel', (event) => event.preventDefault(), { once: true });
+
+    return new Promise((resolve) => {
+        const submit = (event) => {
+            event.preventDefault();
+            const username = cleanUsername(input.value);
+            if (!username) {
+                error.textContent = 'יש להזין שם פרופיל תקין';
+                input.focus();
+                return;
+            }
+            form.removeEventListener('submit', submit);
+            dialog.close();
+            resolve(username);
+        };
+        form.addEventListener('submit', submit);
+        queueMicrotask(() => input.focus());
+    });
+}
+
+function updateProfileButton(currentUser) {
+    const userBtn = $('userBtn');
+    if (!userBtn) return;
+    const label = userBtn.querySelector('span:last-child');
+    if (label) label.textContent = currentUser;
+    else userBtn.textContent = `👤 ${currentUser}`;
+    userBtn.setAttribute('aria-label', `פרופיל נוכחי: ${currentUser}. לחיצה להחלפה`);
+    userBtn.onclick = async (event) => {
+        event.preventDefault();
+        await logout();
+    };
+}
+
+async function initializeAuth() {
+    const isLocalDevelopment = ['localhost', '127.0.0.1'].includes(location.hostname);
+    const developmentProfile = isLocalDevelopment
+        ? cleanUsername(new URLSearchParams(location.search).get('devProfile'))
+        : '';
+    let username = developmentProfile || cleanUsername(localStorage.getItem('countdown_username'));
+
+    while (true) {
+        if (!username) username = await requestUsername();
+        try {
+            await authenticateProfile(username);
+            break;
+        } catch (error) {
+            console.error('[auth] profile rejected:', error);
+            if (developmentProfile) {
+                console.warn('[auth] Using local-development profile without cloud authentication');
+                break;
+            }
+            localStorage.removeItem('countdown_username');
+            username = await requestUsername(username, 'הפרופיל לא אושר. בדקו את השם ונסו שוב.');
+        }
+    }
+
+    localStorage.setItem('countdown_username', username);
+    AppState.currentUser = username;
+    updateProfileButton(username);
+    return username;
+}
+
+export function initAuth() {
+    if (!authPromise) authPromise = initializeAuth();
+    return authPromise;
+}
+
 export function getCurrentUser() {
     return AppState.currentUser;
 }
 
-// Logout function
-export function logout() {
+export async function logout() {
     localStorage.removeItem('countdown_username');
+    await signOutProfile().catch(() => {});
     location.reload();
 }

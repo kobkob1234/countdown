@@ -1,187 +1,154 @@
-# 🚀 Deployment Guide
-## FCM + Serverless Notifications
+# Production deployment and migration
 
----
+This release keeps GitHub Pages for the PWA, Vercel Hobby for APIs, Firebase
+Realtime Database for data, and cron-job.org as the single one-minute scheduler.
+GitHub Actions is a manual smoke/recovery tool only.
 
-> **✅ This system works 24/7 even when your PC is off.**  
-> The notification logic runs on Vercel's cloud servers, triggered automatically by Cron-job.org every minute.
+## 1. Create staging first
 
----
+Create a separate Firebase project with two synthetic profiles. Enable:
 
-## 📋 Prerequisites
+- Realtime Database
+- Firebase Authentication
+- Web Push credentials (VAPID)
 
-Before you begin, you'll need accounts on these services (all free):
+Deploy the included rules to staging before loading any data:
 
-| Service | Purpose | Sign Up |
-|---------|---------|---------|
-| **GitHub** | Code hosting | *(You already have this)* |
-| **Vercel** | Runs the notification script | [vercel.com](https://vercel.com) |
-| **Cron-job.org** | Triggers Vercel every minute | [cron-job.org](https://cron-job.org) |
-
----
-
-## 🔑 Step 1: Get Firebase Service Account
-
-Your Vercel server needs credentials to access your Firebase database.
-
-1. Open [Firebase Console](https://console.firebase.google.com/)
-2. Select your project: **countdown-463de**
-3. Click **⚙️ Settings** → **Project Settings**
-4. Navigate to **Service accounts** tab
-5. Click **"Generate new private key"**
-6. **Download** the `.json` file
-
-> ⚠️ **Security Warning**  
-> This file contains sensitive credentials. Never commit it to Git or share it publicly.
-
----
-
-## 🔐 Step 2: Generate API Key
-
-Create a secret key to protect your API endpoint:
-
-**Option A - Terminal (Mac/Linux):**
 ```bash
-openssl rand -base64 32
+firebase use YOUR_STAGING_PROJECT
+firebase deploy --only database
 ```
 
-**Option B - Online:**
-Use any random string generator (32+ characters recommended)
+Do not deploy the new rules to production until the session API is live: the
+browser must obtain a Firebase custom token before the rules will admit it.
 
-**Example output:**
+## 2. Configure Vercel
+
+Create a Firebase service-account key and add these environment variables to
+the Vercel project. Never commit their values.
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `FIREBASE_SERVICE_ACCOUNT` | yes | Complete service-account JSON |
+| `FIREBASE_DATABASE_URL` | yes | Realtime Database URL |
+| `ALLOWED_USERNAMES` | yes | Exactly two comma-separated existing usernames |
+| `CRON_API_KEY` | yes | Random 32-byte-or-longer scheduler secret |
+| `VAPID_PUBLIC_KEY` | yes | Web Push public key |
+| `VAPID_PRIVATE_KEY` | yes | Web Push private key |
+| `VAPID_SUBJECT` | yes | A `mailto:` contact or site URL |
+| `APP_URL` | yes | GitHub Pages PWA URL, including its subpath |
+| `ALLOWED_WEB_ORIGINS` | recommended | Comma-separated browser origins allowed to call the APIs |
+| `NOTIFICATION_ACTION_API_URL` | recommended | `https://YOUR-VERCEL-DOMAIN/api/notification-action` |
+
+Set the browser API base before the app starts if the production Vercel domain
+is not `https://counter-anti.vercel.app`:
+
+```html
+<script>window.COUNTER_ANTI_API_BASE = 'https://YOUR-VERCEL-DOMAIN';</script>
 ```
-Xk9pQ2mR7vN3jL5wA8sD1fG4hY6tU0iO+bC2xZ9qE3w=
-```
 
-📝 **Save this key** — you'll need it in Steps 3 and 4.
+The server exposes:
 
----
+- `POST /api/session`
+- `POST /api/cron`
+- `POST /api/notification-action`
+- `POST /api/push/test`
+- `GET /api/health`
 
-## ☁️ Step 3: Deploy to Vercel
+## 3. Configure cron-job.org
 
-### 3.1 Push Code to GitHub
+Create one cron job with:
+
+| Setting | Value |
+| --- | --- |
+| URL | `https://YOUR-VERCEL-DOMAIN/api/cron` |
+| Method | `POST` |
+| Header | `x-api-key: YOUR_CRON_API_KEY` |
+| Schedule | Every minute |
+| Timeout | 30 seconds |
+| Failure/recovery alerts | Enabled |
+
+Do not place the secret in the URL or query string. Remove any older cron jobs
+and disable any scheduled GitHub Actions sender so there is only one production
+trigger.
+
+The function stops before the 30-second timeout, catches up at most 15 minutes,
+and records a sanitized heartbeat for the in-app health panel.
+
+## 4. Back up and migrate data
+
+Export production immediately before applying a migration:
+
 ```bash
-git add .
-git commit -m "Add FCM serverless notifications"
-git push
+npm run data:export -- --out backups/production-before-v2.json
 ```
 
-### 3.2 Import Project
-1. Go to [Vercel Dashboard](https://vercel.com/dashboard)
-2. Click **"Add New..."** → **"Project"**
-3. Select your repository: `counter-anti`
+The backup is written with owner-only file permissions. Keep it outside source
+control and copy it to protected storage.
 
-### 3.3 Configure Environment Variables
+Preview the migration first:
 
-In the deployment settings, add these variables:
-
-| Variable | Value |
-|----------|-------|
-| `FIREBASE_SERVICE_ACCOUNT` | *Paste the entire JSON content from Step 1* |
-| `FIREBASE_DATABASE_URL` | `https://countdown-463de-default-rtdb.firebaseio.com` |
-| `APP_URL` | `https://kobkob1234.github.io/countdown/` |
-| `CRON_API_KEY` | *Your secret key from Step 2* |
-
-### 3.4 Deploy
-Click **Deploy** and wait for completion.
-
-📝 **Note your domain** (e.g., `https://counter-anti.vercel.app`)
-
----
-
-## ⏰ Step 4: Configure Cron-job.org
-
-This service will "wake up" your Vercel function every minute.
-
-1. Sign in to [Cron-job.org](https://cron-job.org/)
-2. Click **"Create Cronjob"**
-
-### Configuration
-
-| Field | Value |
-|-------|-------|
-| **Title** | `PWA Reminders` |
-| **URL** | `https://YOUR-DOMAIN.vercel.app/api/cron?key=YOUR_API_KEY` |
-| **Schedule** | Every 1 minute |
-
-> 📌 Replace `YOUR-DOMAIN` with your Vercel domain  
-> 📌 Replace `YOUR_API_KEY` with your key from Step 2
-
-3. Click **Create**
-
----
-
-## ✅ Step 5: Verify Setup
-
-| Check | Expected Result |
-|-------|-----------------|
-| Cron-job.org History | Shows `200 OK` responses |
-| Create a test task | Notification arrives within 1-2 minutes |
-
-### Test Flow:
-1. Open your PWA
-2. Enable notifications (click the 🔔 button)
-3. Create a task with reminder set to "1 minute before"
-4. **Close the app completely**
-5. Wait for the notification ✨
-
----
-
-## 🔧 Troubleshooting
-
-### ❌ Cron job returns 401 Unauthorized
-- The API key in the URL doesn't match Vercel's `CRON_API_KEY`
-- Check for typos or extra spaces
-
-### ❌ Cron job returns 500 Error
-- Check Vercel's **Function Logs** for details
-- Verify `FIREBASE_SERVICE_ACCOUNT` is valid JSON
-
-### ❌ No notifications on Android
-1. Ensure you clicked the 🔔 button in the app
-2. Check Android Settings → Apps → Chrome → Notifications → Enabled
-3. Disable battery optimization for Chrome
-
-### ❌ Notifications delayed
-- Normal delay is up to 60 seconds (cron frequency)
-- Check if Android "Doze Mode" is restricting the app
-
----
-
-## 📊 Environment Variables Reference
-
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `FIREBASE_SERVICE_ACCOUNT` | ✅ | JSON credentials from Firebase Console |
-| `FIREBASE_DATABASE_URL` | ✅ | Your Realtime Database URL |
-| `APP_URL` | ✅ | Your PWA URL (with trailing `/`) |
-| `CRON_API_KEY` | ✅ | Secret for API authentication |
-
----
-
-## 🏗️ Architecture Summary
-
-```
-┌─────────────────┐     Every 1 min     ┌─────────────────┐
-│  Cron-job.org   │ ──────────────────► │     Vercel      │
-│  (Free Trigger) │                     │  (Serverless)   │
-└─────────────────┘                     └────────┬────────┘
-                                                 │
-                                                 │ Reads DB
-                                                 │ Sends FCM
-                                                 ▼
-                                        ┌─────────────────┐
-                                        │    Firebase     │
-                                        │  (Database +    │
-                                        │   Messaging)    │
-                                        └────────┬────────┘
-                                                 │
-                                                 │ Push Notification
-                                                 ▼
-                                        ┌─────────────────┐
-                                        │  Your Phone     │
-                                        │  (Android PWA)  │
-                                        └─────────────────┘
+```bash
+npm run data:migrate:v2
 ```
 
-**Key Point:** Your PC is not in this diagram. Everything runs in the cloud! 🎉
+Review its counts and warnings. Only then apply it:
+
+```bash
+npm run data:migrate:v2 -- --apply
+```
+
+The migration is restartable, preserves IDs and user paths, converts planner
+arrays into per-block records, and keeps legacy copies. The client dual-reads
+legacy data for one release but writes only schema version 2. Keep the legacy
+backup read-only for at least seven stable days.
+
+Exam HTML is not blindly re-saved by the server migration. The authenticated
+client reads the legacy snapshot once and writes validated structured exam data.
+Confirm exam counts and content for both profiles before legacy removal.
+
+## 5. Build and deploy the PWA
+
+```bash
+npm ci
+npm test
+npm run lint
+npm run typecheck
+npm run build
+```
+
+Publish `dist/` through the existing GitHub Pages workflow. The Vite build uses
+relative asset URLs, so it remains valid under the repository subpath. The
+generated service worker caches the actual hashed build assets and offers a
+non-blocking update action instead of reloading while a user may be editing.
+
+## 6. Production verification
+
+For each of the two profiles:
+
+1. Sign in with the existing username.
+2. Install the PWA on Android Chrome and enable notifications.
+3. Open the notification-health panel and confirm permission, installation,
+   subscription, device check-in, and a fresh scheduler run.
+4. Use the round-trip test button.
+5. Test shared-event and private-task reminders while visible, backgrounded,
+   swiped away, and with the screen locked.
+6. Confirm snooze affects only the tapping profile and complete cannot update
+   the other profile's task.
+
+Run at least 20 timed deliveries. Record arrival latency and verify at least 95%
+arrive within 120 seconds, with no duplicate on the same device. Treat a stale
+health heartbeat, cron failure email, or a failed test push as a release blocker.
+
+## 7. Rollback
+
+- Redeploy the previous GitHub Pages and Vercel releases.
+- Leave legacy nodes in place during the dual-read window.
+- Restore the pre-migration export only after comparing the target paths; never
+  overwrite newer production writes wholesale.
+- Re-enable the previous database rules only together with the previous client.
+
+Username-only access intentionally remains weak identity verification. The
+allowlist blocks public listing, arbitrary usernames, cross-profile private data,
+and unauthenticated operational writes, but knowledge of either allowed username
+is still enough to impersonate that profile.

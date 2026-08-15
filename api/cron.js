@@ -29,7 +29,7 @@ function ensureInit() {
     try {
       serviceAccount = JSON.parse(serviceAccountStr);
     } catch (e) {
-      throw new Error('Failed to parse FIREBASE_SERVICE_ACCOUNT: ' + e.message);
+      throw new Error('Failed to parse FIREBASE_SERVICE_ACCOUNT: ' + e.message, { cause: e });
     }
 
     if (Object.keys(serviceAccount).length === 0) {
@@ -58,8 +58,12 @@ function ensureInit() {
 
 // ============================================
 module.exports = async (req, res) => {
+    if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return res.status(405).json({ error: 'Method not allowed' });
+    }
     // Security: Check for API key (MANDATORY)
-    const apiKey = req.query.key || req.headers['x-api-key'];
+    const apiKey = req.headers['x-api-key'];
     const expectedKey = process.env.CRON_API_KEY;
 
     if (!expectedKey || !apiKey || apiKey !== expectedKey) {
@@ -84,6 +88,15 @@ module.exports = async (req, res) => {
         });
     } catch (err) {
         console.error('Cron error:', err);
+        if (admin.apps.length) {
+          const failedAt = Date.now();
+          await admin.database().ref('operations/reminders/latest').set({
+            status: 'failed',
+            failedAt,
+            message: String(err.message || 'unknown').slice(0, 200),
+            expiresAt: failedAt + (7 * 24 * 60 * 60 * 1000)
+          }).catch(() => {});
+        }
         res.status(500).json({ error: err.message });
     }
 };

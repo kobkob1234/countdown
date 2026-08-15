@@ -1,0 +1,199 @@
+:root {
+  --tap-target: 44px;
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
+  --layer-dialog: 10000;
+}
+
+:where(button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: var(--focus-ring);
+}
+
+.app-dialog {
+  width: min(92vw, 420px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  color: var(--text);
+  background: var(--card-bg, var(--surface));
+  box-shadow: 0 24px 80px rgb(0 0 0 / 28%);
+  z-index: var(--layer-dialog);
+}
+
+.app-dialog::backdrop {
+  background: rgb(15 23 42 / 72%);
+  backdrop-filter: blur(6px);
+}
+
+.app-dialog__content {
+  display: grid;
+  gap: 12px;
+  padding: 28px;
+}
+
+.app-dialog__content h1,
+.app-dialog__content p {
+  margin: 0;
+}
+
+.app-dialog__icon {
+  font-size: 36px;
+}
+
+.field-label {
+  margin-block-start: 8px;
+  font-weight: 700;
+}
+
+.app-input {
+  min-height: var(--tap-target);
+  padding-inline: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--input-bg, var(--surface));
+  font: inherit;
+}
+
+.field-error {
+  min-height: 1.4em;
+  color: var(--danger, #dc2626);
+  font-size: 0.9rem;
+}
+
+.app-dialog__primary {
+  min-height: var(--tap-target);
+}
+
+.app-dialog__note {
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.update-banner {
+  position: fixed;
+  inset-inline: 16px;
+  inset-block-end: max(16px, env(safe-area-inset-bottom));
+  z-index: 9000;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  max-width: calc(100vw - 32px);
+  margin-inline: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--card-bg, var(--surface));
+  box-shadow: 0 14px 40px rgb(0 0 0 / 24%);
+}
+
+.update-banner.hidden {
+  display: none;
+}
+
+.update-banner .btn {
+  min-height: var(--tap-target);
+}
+
+.dialog-heading-row,
+.dialog-actions,
+.health-list > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.icon-button {
+  min-width: var(--tap-target);
+  min-height: var(--tap-target);
+  border: 0;
+  border-radius: 50%;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-size: 1.5rem;
+}
+
+.health-list {
+  display: grid;
+  gap: 0;
+  margin: 4px 0;
+}
+
+.health-list > div {
+  min-height: var(--tap-target);
+  border-block-end: 1px solid var(--border);
+}
+
+.health-list dt {
+  color: var(--muted);
+}
+
+.health-list dd {
+  margin: 0;
+  font-weight: 700;
+  text-align: end;
+}
+
+[data-tone="good"] { color: var(--success, #15803d); }
+[data-tone="warn"] { color: var(--warning, #a16207); }
+[data-tone="bad"] { color: var(--danger, #dc2626); }
+
+.dialog-actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+.dialog-actions .btn {
+  min-height: var(--tap-target);
+}
+
+.health-test-result {
+  min-height: 1.5em;
+  overflow-wrap: anywhere;
+}
+
+.more-destinations {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.more-destinations button {
+  display: grid;
+  place-items: center;
+  gap: 6px;
+  min-height: 84px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  color: var(--text);
+  background: var(--input-bg, var(--surface));
+  font: inherit;
+  font-weight: 700;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media (max-width: 768px) {
+  .mobile-nav-item,
+  .header-btn,
+  .icon-only,
+  .btn {
+    min-height: var(--tap-target);
+  }
+}

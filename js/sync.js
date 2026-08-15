@@ -2,7 +2,7 @@
 // Sync Badge Module
 // ============================================
 
-import { AppState, $, SYNC_TIMEOUT_MS, SYNC_MAX_WAIT_MS, SUBJECTS_NO_CACHE_TIMEOUT_MS } from './state.js';
+import { AppState, $, SYNC_TIMEOUT_MS, SYNC_MAX_WAIT_MS, SUBJECTS_NO_CACHE_TIMEOUT_MS } from './state.js?v=71';
 
 // Sync timeouts tracker
 const syncTimeouts = { events: null, tasks: null, subjects: null, subjectsNoCache: null };
