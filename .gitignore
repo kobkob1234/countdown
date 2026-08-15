@@ -27,3 +27,7 @@ backups/
 dist/
 test-results/
 playwright-report/
+.firebase/
+firebase-debug.log
+database-debug.log
+ui-debug.log

@@ -45,6 +45,6 @@ export default defineConfig({
     port: 4173
   },
   test: {
-    include: ['tests/**/*.test.ts']
+    include: ['tests/*.test.ts']
   }
 });

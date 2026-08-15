@@ -115,7 +115,12 @@ npm test
 npm run lint
 npm run typecheck
 npm run build
+npm run test:rules
 ```
+
+`test:rules` starts the local Realtime Database Emulator and requires Java 21
+or newer. Pull requests run the same sequence automatically in the `Quality
+checks` GitHub workflow, including an isolated Java runtime.
 
 Publish `dist/` through the existing GitHub Pages workflow. The Vite build uses
 relative asset URLs, so it remains valid under the repository subpath. The
