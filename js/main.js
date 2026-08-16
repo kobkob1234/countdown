@@ -552,7 +552,9 @@ async function syncPendingSubscriptionFromIndexedDB() {
       const payload = {
         sub: subJson,
         ua: navigator.userAgent,
-        createdAt: Date.now()
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        lastCheckInAt: Date.now()
       };
 
       // Sync to Firebase using the outer Firebase 'db' reference
@@ -4173,7 +4175,7 @@ async function triggerTaskAlert(task, occurrenceIso = null) {
 // ============================================
 // Local "Remind me in 10 minutes" snooze
 // Re-fires an in-app notification after a delay while the PWA is open/active.
-// (Server push handles snooze-while-closed via api/remind-again.js + cron.)
+// (Server push handles snooze-while-closed via notification-action + cron.)
 // ============================================
 
 // Persistent (Service Worker) notifications reliably show up to 2 actions.
@@ -4188,7 +4190,7 @@ function buildLocalSnoozeData(kind, { refId = '', title = '', body = '', minutes
   return {
     localRemindAgain: true,
     remindKind: kind === 'event' ? 'event' : 'task',
-    // The SW needs the user id to record the snooze in Firebase (no app reopen).
+    // The SW needs the user id to route the one-time server action safely.
     remindAgainUserId: String(currentUser || ''),
     taskId: kind === 'event' ? '' : String(refId || ''),
     eventId: kind === 'event' ? String(refId || '') : '',

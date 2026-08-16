@@ -2,6 +2,17 @@ const { getAdminDatabase } = require('./_shared/admin.js');
 const { setCorsHeaders } = require('./_shared/http.js');
 
 const FRESH_MS = 3 * 60 * 1000;
+const FREE_TIER_GUARD = Object.freeze({
+  schedulerIntervalSeconds: 60,
+  projectedMonthlyInvocations: 60 * 24 * 30,
+  maxReminderRunMs: 7500,
+  projectedMaxSchedulerMemoryGbHours: 180,
+  vercelHobbyMemoryGbHours: 360,
+  vercelHobbyInvocations: 1_000_000,
+  firebaseSparkConnections: 100,
+  maxConfiguredUsers: 2,
+  maxPushDevicesPerUser: 5
+});
 
 module.exports = async (req, res) => {
   setCorsHeaders(req, res, 'GET, OPTIONS');
@@ -25,8 +36,11 @@ module.exports = async (req, res) => {
         status: latest.status || 'missing',
         durationMs: Number(latest.durationMs) || null,
         sent: Number(latest.sent) || 0,
-        failed: Number(latest.failed) || 0
-      }
+        failed: Number(latest.failed) || 0,
+        dataReadBytes: Number(latest.dataReadBytes) || 0,
+        dataReadBudgetBytes: Number(latest.dataReadBudgetBytes) || 128 * 1024
+      },
+      freeTierGuard: FREE_TIER_GUARD
     });
   } catch (error) {
     console.error('[health] failed:', error);
@@ -35,7 +49,15 @@ module.exports = async (req, res) => {
       schedulerFresh: false,
       lastRunAt: null,
       ageSeconds: null,
-      lastResult: { status: 'unavailable', durationMs: null, sent: 0, failed: 0 }
+      lastResult: {
+        status: 'unavailable',
+        durationMs: null,
+        sent: 0,
+        failed: 0,
+        dataReadBytes: 0,
+        dataReadBudgetBytes: 128 * 1024
+      },
+      freeTierGuard: FREE_TIER_GUARD
     });
   }
 };

@@ -44,9 +44,22 @@ async function loadSchedulerState() {
     const result = await response.json();
     text('healthScheduler', result.schedulerFresh ? 'פעיל וטרי' : 'דורש בדיקה', result.schedulerFresh ? 'good' : 'bad');
     text('healthSchedulerRun', result.lastRunAt ? new Date(result.lastRunAt).toLocaleString('he-IL') : 'לא זמין', result.schedulerFresh ? 'good' : 'warn');
+    const readBytes = Number(result.lastResult?.dataReadBytes) || 0;
+    const readBudget = Number(result.lastResult?.dataReadBudgetBytes) || 128 * 1024;
+    const readPercent = Math.round((readBytes / readBudget) * 100);
+    text(
+      'healthDataBudget',
+      `${Math.ceil(readBytes / 1024)}KB מתוך ${Math.ceil(readBudget / 1024)}KB (${readPercent}%)`,
+      readPercent <= 80 ? 'good' : readPercent <= 100 ? 'warn' : 'bad'
+    );
+    const memoryProjected = Number(result.freeTierGuard?.projectedMaxSchedulerMemoryGbHours) || 180;
+    const memoryAllowance = Number(result.freeTierGuard?.vercelHobbyMemoryGbHours) || 360;
+    text('healthVercelBudget', `${memoryProjected} מתוך ${memoryAllowance} GB‑שעה (תקרה מתוכננת)`, 'good');
   } catch {
     text('healthScheduler', 'לא ניתן לבדוק', 'bad');
     text('healthSchedulerRun', 'לא זמין', 'warn');
+    text('healthDataBudget', 'לא זמין', 'warn');
+    text('healthVercelBudget', 'לא זמין', 'warn');
   }
 }
 

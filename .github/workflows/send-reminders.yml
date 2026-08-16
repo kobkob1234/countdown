@@ -55,7 +55,7 @@ jobs:
         if: ${{ steps.locate.outputs.has_lock == 'true' }}
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: ${{ steps.locate.outputs.dir }}/package-lock.json
 
@@ -63,7 +63,7 @@ jobs:
         if: ${{ steps.locate.outputs.has_lock != 'true' }}
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Install dependencies (npm ci)
         if: ${{ steps.locate.outputs.has_lock == 'true' }}
@@ -87,15 +87,23 @@ jobs:
           VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}
           FIREBASE_DATABASE_URL: ${{ secrets.FIREBASE_DATABASE_URL }}
           PUSH_APP_URL: ${{ secrets.PUSH_APP_URL }}
+          ALLOWED_USERNAMES: ${{ secrets.ALLOWED_USERNAMES }}
         run: |
           set -euo pipefail
           : "${VAPID_PUBLIC_KEY:?Missing secret VAPID_PUBLIC_KEY}"
           : "${FIREBASE_DATABASE_URL:?Missing secret FIREBASE_DATABASE_URL}"
           : "${PUSH_APP_URL:?Missing secret PUSH_APP_URL}"
+          : "${ALLOWED_USERNAMES:?Missing secret ALLOWED_USERNAMES}"
+
+          ALLOWED_COUNT="$(node -e 'const v=[...new Set(String(process.env.ALLOWED_USERNAMES||"").split(",").map(x=>x.trim().toLowerCase()).filter(Boolean))]; process.stdout.write(String(v.length))')"
+          if [ "$ALLOWED_COUNT" != "2" ]; then
+            echo "ALLOWED_USERNAMES must contain exactly two unique usernames." >&2
+            exit 1
+          fi
 
           CODE_VAPID_PUBLIC_KEY="$(node -e 'const fs=require("fs"); const s=fs.readFileSync("js/main.js","utf8"); const m=s.match(/PUSH_VAPID_PUBLIC_KEY\s*=\s*["\x27]([^"\x27]+)["\x27]/); if(!m){ console.error("Could not find PUSH_VAPID_PUBLIC_KEY in js/main.js"); process.exit(1); } process.stdout.write(m[1]);')"
           if [ "$CODE_VAPID_PUBLIC_KEY" != "$VAPID_PUBLIC_KEY" ]; then
-            echo "VAPID_PUBLIC_KEY secret does not match PUSH_VAPID_PUBLIC_KEY in js/notifications.js." >&2
+            echo "VAPID_PUBLIC_KEY secret does not match PUSH_VAPID_PUBLIC_KEY in js/main.js." >&2
             echo "They must be the same key, otherwise push delivery will fail." >&2
             exit 1
           fi
@@ -109,11 +117,11 @@ jobs:
           VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
           PUSH_APP_URL: ${{ secrets.PUSH_APP_URL }}
-          # URL of the Vercel remind-again API endpoint, e.g. https://your-app.vercel.app/api/remind-again
-          # Set this GitHub secret to enable the "Remind me in 10 minutes" snooze button.
-          REMIND_AGAIN_API_URL: ${{ secrets.REMIND_AGAIN_API_URL }}
+          ALLOWED_USERNAMES: ${{ secrets.ALLOWED_USERNAMES }}
+          NOTIFICATION_ACTION_API_URL: ${{ secrets.NOTIFICATION_ACTION_API_URL }}
           LOOP_SECONDS: "0"
           TRIGGER_WINDOW_MS: "900000"
+          REMINDER_RUN_BUDGET_MS: "6500"
         run: node send-reminders.mjs
 
       - name: Cleanup credentials

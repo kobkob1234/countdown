@@ -12,6 +12,9 @@ function isValidSubscription(value) {
   return value?.endpoint && value?.keys?.p256dh && value?.keys?.auth;
 }
 
+const MAX_TEST_DEVICES = 5;
+const TEST_COOLDOWN_MS = 60 * 1000;
+
 module.exports = async (req, res) => {
   setCorsHeaders(req, res, 'POST, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
@@ -28,8 +31,31 @@ module.exports = async (req, res) => {
 
     const db = getAdminDatabase();
     const snapshot = await db.ref(`users/${decoded.uid}/pushSubscriptions`).once('value');
-    const entries = Object.entries(snapshot.val() || {}).filter(([, value]) => isValidSubscription(value?.sub));
+    const allEntries = Object.entries(snapshot.val() || {});
+    const entries = allEntries
+      .filter(([, value]) => isValidSubscription(value?.sub))
+      .sort(([, a], [, b]) => {
+        const aTs = Number(a?.lastCheckInAt || a?.updatedAt || a?.createdAt) || 0;
+        const bTs = Number(b?.lastCheckInAt || b?.updatedAt || b?.createdAt) || 0;
+        return bTs - aTs;
+      })
+      .slice(0, MAX_TEST_DEVICES);
     if (!entries.length) return res.status(409).json({ error: 'No active device subscription' });
+
+    const requestedAt = Date.now();
+    const rateLimitRef = db.ref(`operations/pushTestRateLimits/${decoded.uid}`);
+    const rateLimit = await rateLimitRef.transaction((current) => {
+      if (Number(current?.nextAllowedAt) > requestedAt) return;
+      return {
+        requestedAt,
+        nextAllowedAt: requestedAt + TEST_COOLDOWN_MS,
+        expiresAt: requestedAt + (7 * 24 * 60 * 60 * 1000)
+      };
+    });
+    if (!rateLimit.committed) {
+      res.setHeader('Retry-After', '60');
+      return res.status(429).json({ error: 'יש להמתין דקה בין בדיקות Push' });
+    }
 
     const deliveryId = `test-${Date.now()}-${crypto.randomBytes(5).toString('hex')}`;
     const payload = JSON.stringify({
@@ -58,7 +84,7 @@ module.exports = async (req, res) => {
 
     const summary = {
       deliveryId,
-      requestedAt: Date.now(),
+      requestedAt,
       sent: results.filter((item) => item.status === 'sent').length,
       failed: results.filter((item) => item.status !== 'sent').length,
       expiresAt: Date.now() + (7 * 24 * 60 * 60 * 1000)

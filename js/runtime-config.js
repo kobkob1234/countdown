@@ -1,7 +1,7 @@
 const configuredApiBase = String(
   window.COUNTDOWN_CONFIG?.apiBaseUrl
   || localStorage.getItem('countdown_api_base_url')
-  || (location.hostname.endsWith('github.io') ? 'https://counter-anti.vercel.app' : '')
+  || (location.hostname.endsWith('github.io') ? 'https://countdown-kobis-projects-0d26d5a6.vercel.app' : '')
 ).trim().replace(/\/$/, '');
 
 export const API_BASE_URL = configuredApiBase;

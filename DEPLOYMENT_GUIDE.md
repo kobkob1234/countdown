@@ -4,6 +4,10 @@ This release keeps GitHub Pages for the PWA, Vercel Hobby for APIs, Firebase
 Realtime Database for data, and cron-job.org as the single one-minute scheduler.
 GitHub Actions is a manual smoke/recovery tool only.
 
+The calculated quotas and hard runtime guardrails are documented in
+[`REMINDER_FREE_TIER_BUDGET.md`](REMINDER_FREE_TIER_BUDGET.md). Recheck them if
+the project grows beyond two profiles or five devices per profile.
+
 ## 1. Create staging first
 
 Create a separate Firebase project with two synthetic profiles. Enable:
@@ -39,13 +43,19 @@ the Vercel project. Never commit their values.
 | `APP_URL` | yes | GitHub Pages PWA URL, including its subpath |
 | `ALLOWED_WEB_ORIGINS` | recommended | Comma-separated browser origins allowed to call the APIs |
 | `NOTIFICATION_ACTION_API_URL` | recommended | `https://YOUR-VERCEL-DOMAIN/api/notification-action` |
+| `NOTIFICATION_ACTION_TOKEN_SECRET` | recommended | Random 32-byte secret; falls back to the VAPID private key |
 
 Set the browser API base before the app starts if the production Vercel domain
 is not `https://counter-anti.vercel.app`:
 
 ```html
-<script>window.COUNTER_ANTI_API_BASE = 'https://YOUR-VERCEL-DOMAIN';</script>
+<script>window.COUNTDOWN_CONFIG = { apiBaseUrl: 'https://YOUR-VERCEL-DOMAIN' };</script>
 ```
+
+The production API deployment must be publicly reachable. Disable Vercel
+Deployment Protection for the production domain only; every sensitive route
+still enforces its own Firebase token, one-time action token, or `x-api-key`.
+Preview deployments may remain protected.
 
 The server exposes:
 

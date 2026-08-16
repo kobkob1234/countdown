@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["fra1"],
+  "functions": {
+    "api/cron.js": { "maxDuration": 12 },
+    "api/health.js": { "maxDuration": 5 },
+    "api/session.js": { "maxDuration": 10 },
+    "api/notification-action.js": { "maxDuration": 10 },
+    "api/push/test.js": { "maxDuration": 10 }
+  }
+}

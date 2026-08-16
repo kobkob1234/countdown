@@ -60,4 +60,37 @@ describe('per-device delivery reliability', () => {
     const due = Date.now() + 60_000;
     expect(core._test.shouldTrigger(due - 60_000 + core._test.windowMs + 1, due, 1)).toBe(false);
   });
+
+  it('keeps the every-minute scheduler inside the Vercel Hobby memory envelope', () => {
+    const invocationsPerThirtyDays = 60 * 24 * 30;
+    const hobbyMemoryGbHours = 360;
+    const projectedMaximumGbHours = invocationsPerThirtyDays
+      * (core._test.maxRunBudgetMs / 1000)
+      * 2
+      / 3600;
+
+    expect(core._test.maxRunBudgetMs).toBeLessThanOrEqual(7500);
+    expect(projectedMaximumGbHours).toBeLessThanOrEqual(hobbyMemoryGbHours * 0.5);
+    expect(core._test.maxConfiguredUsers).toBe(2);
+    expect(core._test.maxSubscriptionsPerUser).toBeLessThanOrEqual(5);
+
+    const projectedFirebaseBytes = invocationsPerThirtyDays * core._test.maxReminderReadBytes;
+    expect(projectedFirebaseBytes).toBeLessThan(6 * 1024 * 1024 * 1024);
+  });
+
+  it('reuses an opaque action token for the same occurrence without crossing users', () => {
+    const context = {
+      type: 'task',
+      taskId: 'task-1',
+      occurrence: '2026-08-16T10:00:00.000Z',
+      baseDedupeKey: 'task|one|task-1|2026-08-16T10:00:00.000Z|10'
+    };
+    const first = core._test.buildActionToken('test-secret', 'one', context);
+    const repeated = core._test.buildActionToken('test-secret', 'one', context);
+    const otherUser = core._test.buildActionToken('test-secret', 'two', context);
+
+    expect(first).toBe(repeated);
+    expect(first).not.toBe(otherUser);
+    expect(first).not.toContain('task-1');
+  });
 });
