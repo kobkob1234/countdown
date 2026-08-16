@@ -1321,6 +1321,142 @@
     // SAVE / SYNC
     // ===========================
 
+    const safeCssColor = (value) => {
+        const color = String(value || '').trim();
+        if (!color || color.length > 64) return '';
+        return window.CSS?.supports?.('color', color) ? color : '';
+    };
+
+    const serializeExamPlan = (container) => {
+        const days = {};
+        const goals = {};
+        container.querySelectorAll('td[data-date]').forEach((td) => {
+            const date = String(td.dataset.date || '');
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+            const banner = td.querySelector('.exam-banner');
+            days[date] = {
+                date,
+                passed: td.classList.contains('day-passed'),
+                examDay: td.classList.contains('exam-day'),
+                countdownEnabled: td.classList.contains('countdown-enabled'),
+                title: banner?.textContent?.trim() || '',
+                bannerColor: safeCssColor(banner?.style?.backgroundColor || banner?.style?.background),
+                tileColor: safeCssColor(td.style.backgroundColor || td.style.background),
+                chips: Array.from(td.querySelectorAll(':scope > .chip, :scope > .exam-banner-wrapper ~ .chip')).map((chip, index) => ({
+                    id: chip.dataset.id || `${date}-${index}`,
+                    title: chip.querySelector('.chip-label')?.textContent?.trim() || '',
+                    completed: chip.classList.contains('completed'),
+                    colorClass: ALL_COLOR_CLASSES.find((name) => chip.classList.contains(name)) || '',
+                    color: safeCssColor(chip.style.backgroundColor || chip.style.background),
+                    order: index
+                }))
+            };
+
+            const weekGoal = td.parentElement?.nextElementSibling?.classList.contains('week-goal-row')
+                ? td.parentElement.nextElementSibling.querySelector('.week-goal-text')?.textContent?.trim()
+                : '';
+            if (weekGoal) goals[date] = weekGoal;
+        });
+
+        const months = [...new Set(Object.keys(days).map((date) => date.slice(0, 7)))].map((month) => ({
+            id: month,
+            title: `${HEBREW_MONTHS[Number(month.slice(5, 7)) - 1] || ''} ${month.slice(0, 4)}`.trim()
+        }));
+        let legend = [];
+        try {
+            const parsed = JSON.parse(localStorage.getItem('examLegendConfig') || '[]');
+            if (Array.isArray(parsed)) legend = parsed.slice(0, 16).map((item) => ({
+                id: String(item?.id || '').slice(0, 64),
+                name: String(item?.name || '').slice(0, 120),
+                color: safeCssColor(item?.color) || '#888888'
+            }));
+        } catch { /* invalid legacy legend is ignored */ }
+
+        const nowIso = new Date().toISOString();
+        return {
+            schemaVersion: 2,
+            id: 'current',
+            title: container.querySelector('h1')?.textContent?.trim() || '',
+            months,
+            days,
+            goals,
+            legend,
+            visibleMonthCount,
+            currentMonthOffset,
+            createdAt: container.examPlanCreatedAt || nowIso,
+            updatedAt: nowIso,
+            revision: (Number(container.examRevision) || 0) + 1,
+            mutationId: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+        };
+    };
+
+    const isValidExamPlan = (value) => value && value.schemaVersion === 2
+        && value.days && typeof value.days === 'object' && !Array.isArray(value.days);
+
+    const applyExamPlan = (container, plan) => {
+        if (!isValidExamPlan(plan)) return false;
+        container.examRevision = Number(plan.revision) || 0;
+        container.examPlanCreatedAt = String(plan.createdAt || new Date().toISOString());
+        if (Number.isInteger(plan.visibleMonthCount) && plan.visibleMonthCount >= 1 && plan.visibleMonthCount <= 12) {
+            visibleMonthCount = plan.visibleMonthCount;
+        }
+        if (Number.isInteger(plan.currentMonthOffset) && Math.abs(plan.currentMonthOffset) <= 120) {
+            currentMonthOffset = plan.currentMonthOffset;
+        }
+        if (Array.isArray(plan.legend)) localStorage.setItem('examLegendConfig', JSON.stringify(plan.legend));
+        renderMonths(container);
+
+        const title = container.querySelector('h1');
+        if (title) title.textContent = String(plan.title || '').slice(0, 240);
+        for (const [date, rawDay] of Object.entries(plan.days)) {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !rawDay || typeof rawDay !== 'object') continue;
+            const td = container.querySelector(`td[data-date="${date}"]`);
+            if (!td) continue;
+            td.classList.toggle('day-passed', rawDay.passed === true);
+            td.classList.toggle('exam-day', rawDay.examDay === true);
+            td.classList.toggle('countdown-enabled', rawDay.countdownEnabled === true);
+            const tileColor = safeCssColor(rawDay.tileColor);
+            if (tileColor) td.style.setProperty('background', tileColor, 'important');
+
+            if (rawDay.examDay || rawDay.title) {
+                const wrapper = document.createElement('div');
+                wrapper.className = 'exam-banner-wrapper';
+                const banner = document.createElement('div');
+                banner.className = 'exam-banner';
+                banner.textContent = String(rawDay.title || '').slice(0, 240);
+                const bannerColor = safeCssColor(rawDay.bannerColor);
+                if (bannerColor) banner.style.setProperty('background', bannerColor, 'important');
+                wrapper.appendChild(banner);
+                td.appendChild(wrapper);
+            }
+
+            const chips = Array.isArray(rawDay.chips) ? rawDay.chips.slice(0, 64) : [];
+            chips.sort((a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0));
+            for (const rawChip of chips) {
+                const chip = document.createElement('div');
+                chip.className = 'chip';
+                if (rawChip?.completed === true) chip.classList.add('completed');
+                if (ALL_COLOR_CLASSES.includes(rawChip?.colorClass)) chip.classList.add(rawChip.colorClass);
+                const chipColor = safeCssColor(rawChip?.color);
+                if (chipColor) chip.style.background = chipColor;
+                const label = document.createElement('span');
+                label.className = 'chip-label';
+                label.textContent = String(rawChip?.title || '').slice(0, 240);
+                chip.appendChild(label);
+                td.appendChild(chip);
+            }
+        }
+        for (const [date, goal] of Object.entries(plan.goals || {})) {
+            const td = container.querySelector(`td[data-date="${date}"]`);
+            const goalText = td?.parentElement?.nextElementSibling?.querySelector('.week-goal-text');
+            if (goalText) goalText.textContent = String(goal || '').slice(0, 500);
+        }
+        setupExamInteractionsInternal(container);
+        updateWeekProgress(container);
+        updateExamCountdowns(container);
+        return true;
+    };
+
     function saveExamState(container) {
         if (!container) return;
         updateWeekProgress(container);
@@ -1333,38 +1469,13 @@
         const table = container.querySelector('.continuous-exam-grid');
         if (table) saveContinuousData(table);
 
-        // Also save combined HTML for Firebase sync (backwards compat)
-        const clone = container.cloneNode(true);
-        clone.removeAttribute('contenteditable');
-        clone.querySelectorAll('.chip').forEach(c => {
-            c.removeAttribute('contenteditable');
-            c.removeAttribute('spellcheck');
-            c.classList.remove('editing');
-        });
-        clone.querySelectorAll('.chip-label').forEach(l => {
-            l.removeAttribute('contenteditable');
-            l.removeAttribute('spellcheck');
-        });
-        clone.querySelectorAll('.exam-editable').forEach(node => {
-            node.removeAttribute('contenteditable');
-            node.removeAttribute('spellcheck');
-        });
-        clone.querySelectorAll('.exam-banner').forEach(b => {
-            b.removeAttribute('contenteditable');
-            b.removeAttribute('spellcheck');
-        });
-        clone.querySelectorAll('.add-tile-btn, .chip-check, .chip-delete, .chip-drag-handle, .chip-color-swatch, .day-passed-toggle, .day-passed-x, .exam-day-toggle, .exam-banner-color-btn, .exam-tile-color-btn, .exam-countdown-toggle, .countdown-badge, .exam-month-nav').forEach(el => el.remove());
-        const htmlContent = clone.innerHTML;
-        localStorage.setItem('examModeContent', htmlContent);
+        const plan = serializeExamPlan(container);
+        localStorage.setItem('examPlanV2', JSON.stringify(plan));
+        container.examRevision = plan.revision;
+        container.examPlanCreatedAt = plan.createdAt;
 
         if (container.dataset.firebaseSync === 'true' && container.currentExamRef && container.firebaseSet) {
-            // Save combined HTML + legend config as a single object
-            const legendConfig = localStorage.getItem('examLegendConfig');
-            container.firebaseSet(container.currentExamRef, {
-                html: htmlContent,
-                legend: legendConfig || null,
-                updatedAt: Date.now()
-            }).catch(err => {
+            container.firebaseSet(container.currentExamRef, plan).catch(err => {
                 console.error('[ExamMode] Failed to sync to cloud:', err);
             });
         }
@@ -1458,9 +1569,9 @@
 
                 // Firebase Sync
                 try {
-                    const { db, ref, set, onValue } = await import('./firebase-config.js');
-                    const { initAuth } = await import('./auth.js');
-                    const currentUser = initAuth();
+                    const { db, ref, set, onValue } = await import('./firebase-config.js?v=71');
+                    const { initAuth } = await import('./auth.js?v=71');
+                    const currentUser = await initAuth();
 
                     if (currentUser) {
                         const examRef = ref(db, `users/${currentUser}/examMode`);
@@ -1478,20 +1589,40 @@
                         }
                         syncBadge.textContent = '⏳';
 
-                        const saved = localStorage.getItem('examModeContent');
+                        const savedLegacy = localStorage.getItem('examModeContent');
+                        let savedPlan = null;
+                        try {
+                            savedPlan = JSON.parse(localStorage.getItem('examPlanV2') || 'null');
+                        } catch { /* invalid local typed cache is ignored */ }
 
                         onValue(examRef, (snapshot) => {
                             syncBadge.textContent = '🟢';
                             syncBadge.title = 'Sync Active';
                             const rawVal = snapshot.val();
+                            if (isValidExamPlan(rawVal)) {
+                                const remoteTime = Date.parse(rawVal.updatedAt || '') || 0;
+                                const localTime = isValidExamPlan(savedPlan) ? (Date.parse(savedPlan.updatedAt || '') || 0) : 0;
+                                if (!savedPlan || remoteTime >= localTime) {
+                                    applyExamPlan(container, rawVal);
+                                    localStorage.setItem('examPlanV2', JSON.stringify(rawVal));
+                                    savedPlan = rawVal;
+                                } else if (isInitialSync) {
+                                    set(examRef, savedPlan);
+                                }
+                                isInitialSync = false;
+                                return;
+                            }
                             // Support both old format (string) and new format ({html, legend, updatedAt})
                             const remoteContent = typeof rawVal === 'object' && rawVal !== null ? rawVal.html : rawVal;
                             const remoteLegend = typeof rawVal === 'object' && rawVal !== null ? rawVal.legend : null;
 
-                            if (remoteContent === null && !rawVal && saved && isInitialSync) {
-                                set(examRef, { html: saved, legend: localStorage.getItem('examLegendConfig') || null, updatedAt: Date.now() })
-                                    .then(() => console.log('[ExamMode] Migration complete.'));
-                            } else if (remoteContent && isInitialSync && !saved) {
+                            if (remoteContent === null && !rawVal && isInitialSync) {
+                                const plan = isValidExamPlan(savedPlan) ? savedPlan : serializeExamPlan(container);
+                                set(examRef, plan).then(() => console.log('[ExamMode] Typed migration complete.'));
+                            } else if (remoteContent && isInitialSync && (savedLegacy || savedPlan)) {
+                                const plan = isValidExamPlan(savedPlan) ? savedPlan : serializeExamPlan(container);
+                                set(examRef, plan).then(() => console.log('[ExamMode] Legacy cloud data migrated to typed data.'));
+                            } else if (remoteContent && isInitialSync && !savedLegacy && !savedPlan) {
                                 // Cloud has data but localStorage is empty (cache cleared / new device)
                                 // Show a visible recovery banner instead of silently restoring
                                 const existingBanner = overlay.querySelector('.exam-recovery-banner');
@@ -1525,6 +1656,7 @@
                                         }
                                         renderMonths(container);
                                         setupExamInteractionsInternal(container);
+                                        saveExamState(container);
                                     };
                                     banner.querySelector('.exam-recovery-dismiss').onclick = () => banner.remove();
                                     // Insert at top of overlay content

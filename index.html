@@ -5,12 +5,12 @@
   <meta charset="utf-8" />
   <meta name="viewport"
     content="width=device-width,initial-scale=1,maximum-scale=5,user-scalable=yes,viewport-fit=cover" />
-  <title>Shared Event Countdowns</title>
+  <title>הספירות והמשימות שלנו</title>
 
   <!-- PWA Meta Tags -->
   <meta name="theme-color" content="#3b82f6" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#171c28" media="(prefers-color-scheme: dark)" />
-  <meta name="description" content="Track countdowns to events and manage tasks with reminders" />
+  <meta name="description" content="ספירות משותפות, משימות פרטיות, תכנון ותזכורות" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -43,9 +43,124 @@
   <link rel="stylesheet" href="css/mobile.css">
   <link rel="stylesheet" href="css/exam.css">
   <link rel="stylesheet" href="css/settings.css">
+  <link rel="stylesheet" href="css/components.css">
 </head>
 
 <body>
+  <dialog class="app-dialog profile-dialog" id="profileDialog" aria-labelledby="profileDialogTitle"
+    aria-describedby="profileDialogDescription">
+    <form method="dialog" id="profileForm" class="app-dialog__content">
+      <div class="app-dialog__icon" aria-hidden="true">👋</div>
+      <h1 id="profileDialogTitle">בחירת פרופיל</h1>
+      <p id="profileDialogDescription">הזינו את שם הפרופיל הקיים כדי להציג את המשימות וההגדרות הפרטיות שלכם.</p>
+      <label class="field-label" for="profileUsername">שם פרופיל</label>
+      <input class="app-input" id="profileUsername" name="username" type="text" autocomplete="username"
+        autocapitalize="none" spellcheck="false" required maxlength="64" />
+      <p class="field-error" id="profileError" role="alert" aria-live="polite"></p>
+      <button class="btn btn-primary app-dialog__primary" type="submit">כניסה</button>
+      <p class="app-dialog__note">הגישה מבוססת על שם פרופיל בלבד ואינה מהווה אימות זהות חזק.</p>
+    </form>
+  </dialog>
+
+  <div class="update-banner hidden" id="updateBanner" role="status" aria-live="polite">
+    <span id="updateBannerText">גרסה חדשה מוכנה.</span>
+    <button class="btn btn-primary" id="applyUpdateBtn" type="button">עדכון עכשיו</button>
+    <button class="btn btn-secondary" id="dismissUpdateBtn" type="button" aria-label="סגירת הודעת העדכון">אחר כך</button>
+  </div>
+
+  <script>
+    (() => {
+      if (!('serviceWorker' in navigator)) return;
+
+      const isLocalDevelopment = ['localhost', '127.0.0.1'].includes(location.hostname);
+      const banner = document.getElementById('updateBanner');
+      const bannerText = document.getElementById('updateBannerText');
+      const applyButton = document.getElementById('applyUpdateBtn');
+      const dismissButton = document.getElementById('dismissUpdateBtn');
+      let registration = null;
+      let userRequestedReload = false;
+
+      const clearApplicationCaches = async () => {
+        const keys = await caches.keys();
+        const scopePath = new URL('./', location.href).pathname;
+        await Promise.all(keys.map(async (key) => {
+          if (key === 'countdown-notify-dedupe-v1') return;
+          const cache = await caches.open(key);
+          const requests = await cache.keys();
+          await Promise.all(requests
+            .filter((request) => new URL(request.url).pathname.startsWith(scopePath))
+            .map((request) => cache.delete(request)));
+          const remaining = await cache.keys();
+          if (remaining.length === 0 && key.includes('countdown')) await caches.delete(key);
+        }));
+      };
+
+      const showUpdate = (message = 'גרסה חדשה מוכנה.') => {
+        if (bannerText) bannerText.textContent = message;
+        banner?.classList.remove('hidden');
+      };
+
+      const activateUpdate = async () => {
+        userRequestedReload = true;
+        if (applyButton) applyButton.disabled = true;
+        if (bannerText) bannerText.textContent = 'מעדכן…';
+        await clearApplicationCaches().catch(() => {});
+        if (registration?.waiting) {
+          registration.waiting.postMessage({ type: 'SKIP_WAITING' });
+          setTimeout(() => location.reload(), 2500);
+        } else {
+          location.reload();
+        }
+      };
+
+      applyButton?.addEventListener('click', activateUpdate);
+      dismissButton?.addEventListener('click', () => banner?.classList.add('hidden'));
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (userRequestedReload) location.reload();
+      });
+
+      if (isLocalDevelopment) {
+        const controlled = Boolean(navigator.serviceWorker.controller);
+        Promise.all([
+          navigator.serviceWorker.getRegistrations().then((items) => Promise.all(items.map((item) => item.unregister()))),
+          clearApplicationCaches()
+        ]).finally(() => {
+          const reloadKey = 'countdown-local-sw-recovery-v71';
+          if (controlled && sessionStorage.getItem(reloadKey) !== 'done') {
+            sessionStorage.setItem(reloadKey, 'done');
+            location.reload();
+          } else if (!controlled) {
+            sessionStorage.removeItem(reloadKey);
+          }
+        });
+        return;
+      }
+
+      navigator.serviceWorker.register('./service-worker.js', {
+        scope: './',
+        updateViaCache: 'none'
+      }).then((currentRegistration) => {
+        registration = currentRegistration;
+        if (registration.waiting) showUpdate();
+        registration.addEventListener('updatefound', () => {
+          const worker = registration.installing;
+          worker?.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) showUpdate();
+          });
+        });
+        registration.update().catch(() => {});
+      }).catch(() => {});
+
+      // If an old cached module crashes before app initialisation, the recovery
+      // action remains usable because this bootstrap lives in network-first HTML.
+      setTimeout(() => {
+        if (typeof window.showView !== 'function') {
+          showUpdate('נטענה גרסה ישנה. יש לרענן כדי להפעיל את כל המסכים.');
+        }
+      }, 6000);
+    })();
+  </script>
+
   <!-- Fixed Header Bar -->
   <div class="fixed-header-bar">
     <button class="header-btn active" id="toggleCountdown">
@@ -74,21 +189,50 @@
       <span>לוח</span>
     </button>
     <span class="sync-badge hidden" id="syncBadge"><span class="sync-dot"></span><span
-        class="sync-text">Syncing…</span></span>
-    <button class="header-btn icon-only" id="calendarSyncBtn" aria-label="Sync with Calendar"
+        class="sync-text">מסנכרן…</span></span>
+    <button class="header-btn icon-only" id="calendarSyncBtn" aria-label="סנכרון עם לוח השנה"
       title="סנכרון עם לוח השנה"><span class="icon" aria-hidden="true">sync</span></button>
-    <button class="header-btn icon-only" id="notifyBtn" aria-label="Enable notifications"
-      title="Enable notifications"><span class="icon" aria-hidden="true">notifications</span></button>
-    <button class="header-btn icon-only" id="helpShortcuts" aria-label="Keyboard shortcuts" title="קיצורים (H)"><span
+    <button class="header-btn icon-only" id="notifyBtn" aria-label="הפעלת התראות"
+      title="הפעלת התראות"><span class="icon" aria-hidden="true">notifications</span></button>
+    <button class="header-btn icon-only" id="notificationHealthBtn" aria-label="מצב התזכורות"
+      title="מצב התזכורות"><span class="icon" aria-hidden="true">monitor_heart</span></button>
+    <button class="header-btn icon-only" id="helpShortcuts" aria-label="קיצורי מקלדת" title="קיצורים (H)"><span
         class="icon" aria-hidden="true">keyboard</span></button>
-    <button class="header-btn icon-only" id="themeToggle" aria-label="Toggle dark mode"><span class="icon"
+    <button class="header-btn icon-only" id="themeToggle" aria-label="החלפת מצב תצוגה"><span class="icon"
         aria-hidden="true">dark_mode</span></button>
     <button class="header-btn" id="userBtn"
       style="margin-left:8px; border:1px solid var(--accent); color:var(--accent);">
       <span class="icon" aria-hidden="true">account_circle</span>
-      <span>Guest</span>
+      <span>פרופיל</span>
     </button>
   </div>
+
+  <dialog class="app-dialog health-dialog" id="notificationHealthDialog" aria-labelledby="notificationHealthTitle">
+    <div class="app-dialog__content">
+      <div class="dialog-heading-row">
+        <div>
+          <h2 id="notificationHealthTitle">בריאות התזכורות</h2>
+          <p>בדיקה של המכשיר ושל שירות השליחה.</p>
+        </div>
+        <button class="icon-button" id="closeNotificationHealthBtn" type="button" aria-label="סגירה">×</button>
+      </div>
+      <dl class="health-list">
+        <div><dt>הרשאה</dt><dd id="healthPermission">בודק…</dd></div>
+        <div><dt>התקנת PWA</dt><dd id="healthInstalled">בודק…</dd></div>
+        <div><dt>מינוי Web Push</dt><dd id="healthSubscription">בודק…</dd></div>
+        <div><dt>בדיקת מכשיר אחרונה</dt><dd id="healthCheckIn">בודק…</dd></div>
+        <div><dt>מתזמן</dt><dd id="healthScheduler">בודק…</dd></div>
+        <div><dt>ריצה מוצלחת אחרונה</dt><dd id="healthSchedulerRun">בודק…</dd></div>
+        <div><dt>נפח סריקת Firebase</dt><dd id="healthDataBudget">בודק…</dd></div>
+        <div><dt>מעטפת Vercel החינמית</dt><dd id="healthVercelBudget">בודק…</dd></div>
+      </dl>
+      <div class="dialog-actions">
+        <button class="btn btn-secondary" id="refreshNotificationHealthBtn" type="button">רענון</button>
+        <button class="btn btn-primary" id="roundTripPushTestBtn" type="button">שליחת בדיקת קצה לקצה</button>
+      </div>
+      <p id="healthTestResult" class="health-test-result" role="status" aria-live="polite"></p>
+    </div>
+  </dialog>
 
   <!-- Exam Mode Overlay -->
   <div id="examModeOverlay">
@@ -101,12 +245,12 @@
   <div class="task-manager-overlay" id="taskManagerOverlay">
 
     <div class="task-manager-header">
-      <div class="task-manager-title"><span class="icon" aria-hidden="true">checklist</span> Task Manager</div>
+      <div class="task-manager-title"><span class="icon" aria-hidden="true">checklist</span> מנהל משימות</div>
       <button class="header-btn" id="toggleTaskSidebar" style="margin-right: 12px;"><span class="icon" aria-hidden="true">folder</span> נושאים</button>
       <button class="header-btn" id="taskSettingsBtn" title="הגדרות" style="margin-right: 8px;"><span class="icon" aria-hidden="true">settings</span></button>
-      <button class="task-manager-close" id="closeTaskManager" aria-label="Close task manager">×</button>
+      <button class="task-manager-close" id="closeTaskManager" aria-label="סגירת מנהל המשימות">×</button>
       <div class="task-search-bar">
-        <input type="text" id="taskSearch" placeholder="חיפוש משימות... / Search tasks..." />
+        <input type="text" id="taskSearch" placeholder="חיפוש משימות..." aria-label="חיפוש משימות" />
       </div>
       <div class="task-filters">
         <button class="filter-pill active" data-filter="all">הכל</button>
@@ -119,7 +263,7 @@
       <div class="task-settings-popover" id="taskSettingsPopover" style="display: none;">
         <div class="settings-row">
           <label class="settings-toggle">
-            <input type="checkbox" id="autoDeleteToggle">
+            <input type="checkbox" id="autoDeleteToggle" aria-label="ניקוי אוטומטי של משימות ישנות">
             <span class="slider"></span>
           </label>
           <div class="settings-label">
@@ -188,7 +332,7 @@
       <!-- Main Content -->
       <div class="task-manager-body">
         <div class="quick-add-task" id="quickAddTask">
-          <input type="text" id="newTaskTitle" placeholder="הוסף משימה... (לדוגמה: להגיש תרגיל מחר 23:00 #מתמטיקה דחוף)"
+          <input type="text" id="newTaskTitle" aria-label="כותרת משימה חדשה" placeholder="הוסף משימה... (לדוגמה: להגיש תרגיל מחר 23:00 #מתמטיקה דחוף)"
             dir="auto" aria-label="הוסף משימה חדשה" />
           <div class="nl-hint">
             <span class="icon" style="font-size:16px;vertical-align:middle">lightbulb</span> <strong>קצרת דרך:</strong> כתוב בשפה טבעית ולחץ Enter!
@@ -294,26 +438,26 @@
             <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap; width: 100%;">
               <div class="label-input-wrapper" style="flex-shrink: 0;">
                 <span class="icon" style="font-size:16px">folder</span>
-                <select id="newTaskSubject"
+                <select id="newTaskSubject" aria-label="נושא המשימה"
                   style="border: none; background: transparent; color: var(--text); font-size: 13px; outline: none; cursor: pointer;">
                   <option value="">ללא נושא</option>
                 </select>
               </div>
               <div class="label-input-wrapper" style="flex-shrink: 0;">
                 <span class="icon" style="font-size:16px">group</span>
-                <select id="newTaskShared"
+                <select id="newTaskShared" aria-label="נושא משותף"
                   style="border: none; background: transparent; color: var(--text); font-size: 13px; outline: none; cursor: pointer;">
                   <option value="">לא משותף</option>
                 </select>
               </div>
               <div class="label-input-wrapper">
                 <span class="icon" style="font-size:16px">event</span>
-                <input type="datetime-local" id="newTaskDue"
+                <input type="datetime-local" id="newTaskDue" aria-label="מועד המשימה"
                   style="width: 180px; border: none; background: transparent; color: var(--text);" />
               </div>
               <div class="label-input-wrapper">
                 <span class="icon" style="font-size:16px">timer</span>
-                <select id="newTaskDuration"
+                <select id="newTaskDuration" aria-label="משך המשימה"
                   style="border: none; background: transparent; color: var(--text); font-size: 13px; outline: none; cursor: pointer;">
                   <option value="0">ללא משך</option>
                   <option value="15">15 דק׳</option>
@@ -327,7 +471,7 @@
               </div>
               <div class="label-input-wrapper">
                 <span style="font-size: 11px; font-weight: 600;">חוזר</span>
-                <select id="newTaskRecurrence"
+                <select id="newTaskRecurrence" aria-label="חזרת המשימה"
                   style="border: none; background: transparent; color: var(--text); font-size: 13px; outline: none; cursor: pointer;">
                   <option value="none">ללא חזרה</option>
                   <option value="daily">יומי</option>
@@ -339,10 +483,10 @@
                   <option value="custom">מותאם אישית...</option>
                 </select>
                 <div class="task-recurrence-custom hidden" id="newTaskRecurrenceCustomWrap">
-                  <input type="number" id="newTaskRecurrenceCustomValue" min="1" step="1"
+                  <input type="number" id="newTaskRecurrenceCustomValue" aria-label="מספר יחידות לחזרה" min="1" step="1"
                     style="width: 60px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: var(--input-bg); color: var(--text);"
                     placeholder="#" />
-                  <select id="newTaskRecurrenceCustomUnit"
+                  <select id="newTaskRecurrenceCustomUnit" aria-label="יחידת החזרה"
                     style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: var(--input-bg); color: var(--text);">
                     <option value="days">ימים</option>
                     <option value="weeks">שבועות</option>
@@ -353,7 +497,7 @@
               </div>
               <div class="label-input-wrapper">
                 <span class="icon" style="font-size:16px">notifications</span>
-                <select id="newTaskReminder"
+                <select id="newTaskReminder" aria-label="תזכורת למשימה"
                   style="border: none; background: transparent; color: var(--text); font-size: 13px; outline: none; cursor: pointer;">
                   <option value="0">ללא תזכורת</option>
                   <option value="1">דקה לפני</option>
@@ -366,10 +510,10 @@
                   <option value="custom">מותאם אישית...</option>
                 </select>
                 <div class="task-reminder-custom hidden" id="newTaskReminderCustomWrap">
-                  <input type="number" id="newTaskReminderCustomValue" min="1" step="1"
+                  <input type="number" id="newTaskReminderCustomValue" aria-label="מספר יחידות לתזכורת" min="1" step="1"
                     style="width: 60px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: var(--input-bg); color: var(--text);"
                     placeholder="#" />
-                  <select id="newTaskReminderCustomUnit"
+                  <select id="newTaskReminderCustomUnit" aria-label="יחידת זמן לתזכורת"
                     style="padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: var(--input-bg); color: var(--text);">
                     <option value="minutes">דקות</option>
                     <option value="hours">שעות</option>
@@ -525,7 +669,7 @@
           <!-- Task Select (Stillpoint pill) -->
           <div class="pomodoro-task-select-wrap">
             <span class="icon pomodoro-task-icon">task_alt</span>
-            <select class="pomodoro-task-select" id="pomodoroTaskSelect">
+            <select class="pomodoro-task-select" id="pomodoroTaskSelect" aria-label="משימה לפומודורו">
               <option value="">בחר משימת מיקוד</option>
             </select>
             <span class="icon pomodoro-task-chevron">expand_more</span>
@@ -577,27 +721,27 @@
             <div class="pomodoro-duration-grid">
               <div class="pomodoro-duration-field">
                 <label for="pomodoroFocus">מיקוד</label>
-                <input type="number" min="5" max="240" id="pomodoroFocus" value="25" />
+                <input type="number" min="5" max="240" id="pomodoroFocus" value="25" aria-label="משך זמן מיקוד בדקות" />
               </div>
               <div class="pomodoro-duration-field">
                 <label for="pomodoroBreak">הפסקה</label>
-                <input type="number" min="3" max="60" id="pomodoroBreak" value="5" />
+                <input type="number" min="3" max="60" id="pomodoroBreak" value="5" aria-label="משך הפסקה בדקות" />
               </div>
               <div class="pomodoro-duration-field">
                 <label for="pomodoroLong">ארוכה</label>
-                <input type="number" min="5" max="90" id="pomodoroLong" value="15" />
+                <input type="number" min="5" max="90" id="pomodoroLong" value="15" aria-label="משך הפסקה ארוכה בדקות" />
               </div>
             </div>
             <div class="pomodoro-duration-field pomodoro-duration-single">
               <label for="pomodoroLongEvery">מחזורים עד הפסקה ארוכה</label>
-              <input type="number" min="1" max="8" id="pomodoroLongEvery" value="4" />
+              <input type="number" min="1" max="8" id="pomodoroLongEvery" value="4" aria-label="מספר מחזורים עד הפסקה ארוכה" />
             </div>
             <div class="pomodoro-sound-field">
               <label>צליל התראה</label>
               <div class="pomodoro-sound-row">
                 <div class="pomodoro-sound-select-wrap">
                   <span class="icon" style="font-size:18px">volume_up</span>
-                  <select class="pomodoro-sound-select" id="pomodoroSound">
+                  <select class="pomodoro-sound-select" id="pomodoroSound" aria-label="צליל פומודורו">
                     <option value="chime">צלצול</option>
                     <option value="soft">מדיטציה</option>
                     <option value="bell">פעמון</option>
@@ -620,14 +764,14 @@
             <div class="pomodoro-toggle-row">
               <label for="pomodoroAutoContinue">מעבר אוטומטי</label>
               <label class="pomodoro-toggle">
-                <input type="checkbox" id="pomodoroAutoContinue" />
+                <input type="checkbox" id="pomodoroAutoContinue" aria-label="המשך אוטומטי בפומודורו" />
                 <span class="pomodoro-toggle-track"></span>
               </label>
             </div>
             <div class="pomodoro-toggle-row">
               <label for="pomodoroSoundEnabled">צליל</label>
               <label class="pomodoro-toggle">
-                <input type="checkbox" id="pomodoroSoundEnabled" checked />
+                <input type="checkbox" id="pomodoroSoundEnabled" checked aria-label="הפעלת צלילי פומודורו" />
                 <span class="pomodoro-toggle-track"></span>
               </label>
             </div>
@@ -637,7 +781,7 @@
         <!-- Bottom Actions -->
         <div class="pomodoro-bottom-actions pomodoro-secondary">
           <label class="pomodoro-option pomodoro-mini-toggle">
-            <input type="checkbox" id="pomodoroMiniToggle" />
+            <input type="checkbox" id="pomodoroMiniToggle" aria-label="הצגת פומודורו ממוזער" />
             <span>מיני</span>
           </label>
           <button class="pomodoro-btn-ghost" id="pomodoroPiP" title="PiP">
@@ -800,18 +944,18 @@
 
       <div class="planner-add-field">
         <label for="plannerBlockTitle" class="planner-add-label">שם הפעילות *</label>
-        <input type="text" class="planner-add-input" id="plannerBlockTitle" placeholder="מה אתה מתכנן לעשות?"
+        <input type="text" class="planner-add-input" id="plannerBlockTitle" aria-label="כותרת פעילות" placeholder="מה אתה מתכנן לעשות?"
           dir="auto" />
       </div>
 
       <div class="planner-add-row">
         <div class="planner-add-field">
           <label for="plannerBlockStart" class="planner-add-label">שעת התחלה</label>
-          <input type="time" class="planner-add-input" id="plannerBlockStart" style="direction: ltr;" />
+          <input type="time" class="planner-add-input" id="plannerBlockStart" aria-label="שעת התחלה" style="direction: ltr;" />
         </div>
         <div class="planner-add-field">
           <label for="plannerBlockEnd" class="planner-add-label">שעת סיום</label>
-          <input type="time" class="planner-add-input" id="plannerBlockEnd" style="direction: ltr;" />
+          <input type="time" class="planner-add-input" id="plannerBlockEnd" aria-label="שעת סיום" style="direction: ltr;" />
         </div>
       </div>
 
@@ -859,7 +1003,7 @@
 
       <div class="planner-add-field">
         <label for="plannerBlockCategory" class="planner-add-label">קטגוריה (אופציונלי)</label>
-        <select class="planner-add-input" id="plannerBlockCategory">
+        <select class="planner-add-input" id="plannerBlockCategory" aria-label="קטגוריית פעילות">
           <option value="">ללא קטגוריה</option>
           <option value="work">עבודה</option>
           <option value="study">לימודים</option>
@@ -873,13 +1017,13 @@
 
       <div class="planner-add-field">
         <label for="plannerBlockNotes" class="planner-add-label">הערות (אופציונלי)</label>
-        <textarea class="planner-add-input" id="plannerBlockNotes" rows="2" placeholder="הוסף פרטים נוספים..."
+        <textarea class="planner-add-input" id="plannerBlockNotes" aria-label="הערות לפעילות" rows="2" placeholder="הוסף פרטים נוספים..."
           dir="auto"></textarea>
       </div>
 
       <div class="planner-add-field">
         <label for="plannerBlockReminder" class="planner-add-label">תזכורת</label>
-        <select class="planner-add-input" id="plannerBlockReminder">
+        <select class="planner-add-input" id="plannerBlockReminder" aria-label="תזכורת לפעילות">
           <option value="0">ללא תזכורת</option>
           <option value="5">5 דקות לפני</option>
           <option value="10">10 דקות לפני</option>
@@ -891,7 +1035,7 @@
 
       <div class="planner-add-field">
         <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
-          <input type="checkbox" id="plannerBlockRepeat" />
+          <input type="checkbox" id="plannerBlockRepeat" aria-label="חזרה על הפעילות" />
           <span style="font-size: 13px; color: var(--text);"><span class="icon" style="font-size:16px;vertical-align:middle">repeat</span> חזור כל יום</span>
         </label>
       </div>
@@ -908,10 +1052,10 @@
   <div class="subject-modal" id="subjectModal">
     <div class="subject-modal-card">
       <h3 id="subjectModalTitle">הוסף נושא חדש</h3>
-      <input type="text" id="subjectNameInput" placeholder="שם הנושא (לדוגמה: מתמטיקה, עבודה, אישי)" dir="auto" />
+      <input type="text" id="subjectNameInput" aria-label="שם הנושא" placeholder="שם הנושא (לדוגמה: מתמטיקה, עבודה, אישי)" dir="auto" />
 
       <div class="task-edit-section-title" style="margin: 16px 0 10px 0;">נושא אב (אופציונלי)</div>
-      <select id="parentSubjectSelect"
+      <select id="parentSubjectSelect" aria-label="נושא אב"
         style="width: 100%; padding: 12px 14px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text); outline: none; cursor: pointer; margin-bottom: 16px;">
         <option value="">ללא (נושא ראשי)</option>
       </select>
@@ -938,7 +1082,7 @@
       <div id="subjectSharingSection" style="background: var(--day-other); border-radius: 10px; padding: 12px;">
         <div id="sharedWithList" style="margin-bottom: 10px;"></div>
         <div style="display: flex; gap: 8px;">
-          <input type="text" id="shareWithUserInput" placeholder="הזן שם משתמש לשיתוף" dir="auto"
+          <input type="text" id="shareWithUserInput" aria-label="שם המשתמש לשיתוף" placeholder="הזן שם משתמש לשיתוף" dir="auto"
             style="flex: 1; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; background: var(--input-bg); color: var(--text);" />
           <button type="button" id="addShareUserBtn" class="btn btn-primary"
             style="padding: 8px 16px; font-size: 13px;">הוסף</button>
@@ -1009,7 +1153,7 @@
       <h2 id="alertTitle">Reminder!</h2>
       <p id="alertMessage" style="font-size: 18px; margin: 10px 0; color: var(--text);">Event is starting soon</p>
       <div class="reminder-actions">
-        <button class="btn btn-primary" id="closeAlertBtn" style="width: 100%;">Dismiss</button>
+        <button class="btn btn-primary" id="closeAlertBtn" style="width: 100%;">סגירה</button>
       </div>
     </div>
   </div>
@@ -1050,7 +1194,7 @@
 
       <div class="reminder-actions" style="display: flex; gap: 8px;">
         <button class="btn" id="closeCalendarSyncBtn"
-          style="flex: 1; background: var(--day-other); color: var(--muted);">סגור / Close</button>
+          style="flex: 1; background: var(--day-other); color: var(--muted);">סגירה</button>
         <button class="btn btn-primary" id="importCalendarEventsBtn" style="flex: 1; display: none;">ייבא /
           Import</button>
       </div>
@@ -1061,8 +1205,8 @@
     <div class="main-content">
       <div class="container">
         <header class="header" style="position: relative;">
-          <h1 style="margin-right: 40px; margin-left: 40px;"><span class="icon" style="font-size:28px;vertical-align:middle">timer</span> Shared Event Countdowns</h1>
-          <p>Events sync live across all devices</p>
+          <h1 style="margin-right: 40px; margin-left: 40px;"><span class="icon" style="font-size:28px;vertical-align:middle">timer</span> הספירות המשותפות שלנו</h1>
+          <p>האירועים מסתנכרנים בזמן אמת בין המכשירים</p>
           <button id="countdownSettingsBtn" class="header-btn icon-only" title="הגדרות"
             style="position: absolute; right: 0; top: 0; background: transparent; color: var(--text-muted);">
             <span class="icon" aria-hidden="true" style="font-size: 20px;">settings</span>
@@ -1073,7 +1217,7 @@
             style="display: none; top: 40px; right: 0; width: 300px;">
             <div class="settings-row">
               <label class="settings-toggle">
-                <input type="checkbox" id="autoDeleteEventsToggle">
+                <input type="checkbox" id="autoDeleteEventsToggle" aria-label="ניקוי אוטומטי של אירועים ישנים">
                 <span class="slider"></span>
               </label>
               <div class="settings-label">
@@ -1086,35 +1230,35 @@
 
         <div class="input-panel" id="inputPanel">
           <div class="input-row">
-            <input type="text" id="eventName" placeholder="Event name..." autocomplete="off" aria-label="Event name" />
-            <input type="datetime-local" id="eventDate" aria-label="Event date and time" max="9999-12-31T23:59" />
-            <select id="eventReminder" class="reminder-select" aria-label="Reminder time">
-              <option value="0">No Reminder</option>
-              <option value="5">5 minutes before</option>
-              <option value="10">10 minutes before</option>
-              <option value="60">1 hour before</option>
-              <option value="1440">1 day before</option>
-              <option value="2880">2 days before</option>
-              <option value="4320">3 days before</option>
-              <option value="10080">1 week before</option>
-              <option value="custom">Custom…</option>
+            <input type="text" id="eventName" placeholder="שם האירוע..." autocomplete="off" aria-label="שם האירוע" />
+            <input type="datetime-local" id="eventDate" aria-label="תאריך ושעת האירוע" max="9999-12-31T23:59" />
+            <select id="eventReminder" class="reminder-select" aria-label="זמן התזכורת">
+              <option value="0">ללא תזכורת</option>
+              <option value="5">5 דקות לפני</option>
+              <option value="10">10 דקות לפני</option>
+              <option value="60">שעה לפני</option>
+              <option value="1440">יום לפני</option>
+              <option value="2880">יומיים לפני</option>
+              <option value="4320">3 ימים לפני</option>
+              <option value="10080">שבוע לפני</option>
+              <option value="custom">מותאם אישית…</option>
             </select>
             <div class="reminder-custom hidden" id="reminderCustomWrap" aria-label="Custom reminder">
-              <input type="number" id="eventReminderCustomValue" min="1" step="1" inputmode="numeric"
-                placeholder="Custom" aria-label="Custom reminder value" />
-              <select id="eventReminderCustomUnit" aria-label="Custom reminder unit">
-                <option value="minutes">minutes</option>
-                <option value="hours">hours</option>
-                <option value="days">days</option>
-                <option value="weeks">weeks</option>
+              <input type="number" id="eventReminderCustomValue" aria-label="מספר יחידות לתזכורת האירוע" min="1" step="1" inputmode="numeric"
+                placeholder="מספר" />
+              <select id="eventReminderCustomUnit" aria-label="יחידת זמן לתזכורת">
+                <option value="minutes">דקות</option>
+                <option value="hours">שעות</option>
+                <option value="days">ימים</option>
+                <option value="weeks">שבועות</option>
               </select>
             </div>
-            <button class="btn btn-primary" id="addBtn">Add Event</button>
-            <button class="btn btn-cancel" id="cancelBtn">Cancel</button>
-            <button class="btn btn-ghost" id="clearBtn">Clear All</button>
+            <button class="btn btn-primary" id="addBtn">הוספת אירוע</button>
+            <button class="btn btn-cancel" id="cancelBtn">ביטול</button>
+            <button class="btn btn-ghost" id="clearBtn">מחיקת הכול</button>
           </div>
           <div class="input-row-notes">
-            <textarea id="eventNotes" placeholder="Notes (optional)..." aria-label="Event notes"></textarea>
+            <textarea id="eventNotes" placeholder="הערות (לא חובה)..." aria-label="הערות לאירוע"></textarea>
           </div>
         </div>
 
@@ -1131,7 +1275,7 @@
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
               d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
           </svg>
-          <p>No events yet. Add your first countdown above!</p>
+          <p>אין אירועים עדיין. אפשר להוסיף את הספירה הראשונה למעלה.</p>
         </div>
       </div>
     </div>
@@ -1178,18 +1322,18 @@
     <div class="mobile-sheet-content">
       <div class="sheet-form-group">
         <label class="sheet-form-label" for="mobileEventName">שם האירוע</label>
-        <input type="text" id="mobileEventName" placeholder="למשל: מבחן מתמטיקה, יום הולדת..." autocomplete="off"
+        <input type="text" id="mobileEventName" aria-label="שם האירוע" placeholder="למשל: מבחן מתמטיקה, יום הולדת..." autocomplete="off"
           dir="auto" />
       </div>
 
       <div class="sheet-form-group">
         <label class="sheet-form-label" for="mobileEventDate">תאריך ושעה</label>
-        <input type="datetime-local" id="mobileEventDate" max="9999-12-31T23:59" style="direction: ltr;" />
+        <input type="datetime-local" id="mobileEventDate" aria-label="מועד האירוע" max="9999-12-31T23:59" style="direction: ltr;" />
       </div>
 
       <div class="sheet-form-group">
         <label class="sheet-form-label" for="mobileEventReminder">תזכורת</label>
-        <select id="mobileEventReminder">
+        <select id="mobileEventReminder" aria-label="תזכורת לאירוע">
           <option value="0">ללא תזכורת</option>
           <option value="5">5 דקות לפני</option>
           <option value="10">10 דקות לפני</option>
@@ -1202,7 +1346,7 @@
 
       <div class="sheet-form-group">
         <label class="sheet-form-label" for="mobileEventNotes">הערות (אופציונלי)</label>
-        <textarea id="mobileEventNotes" placeholder="פרטים נוספים..." dir="auto"></textarea>
+        <textarea id="mobileEventNotes" aria-label="הערות לאירוע" placeholder="פרטים נוספים..." dir="auto"></textarea>
       </div>
 
       <div class="mobile-sheet-actions">
@@ -1224,11 +1368,11 @@
     <div class="mobile-sheet-content">
       <div class="sheet-form-group">
         <label class="sheet-form-label" for="mobileQuickTaskTitle">שם המשימה</label>
-        <input type="text" id="mobileQuickTaskTitle" placeholder="למשל: להגיש עבודה, לקנות..." autocomplete="off" dir="auto" />
+        <input type="text" id="mobileQuickTaskTitle" aria-label="כותרת משימה מהירה" placeholder="למשל: להגיש עבודה, לקנות..." autocomplete="off" dir="auto" />
       </div>
       <div class="sheet-form-group">
         <label class="sheet-form-label" for="mobileQuickTaskDue">תאריך יעד (אופציונלי)</label>
-        <input type="date" id="mobileQuickTaskDue" style="direction: ltr;" />
+        <input type="date" id="mobileQuickTaskDue" aria-label="תאריך משימה מהירה" style="direction: ltr;" />
       </div>
       <div class="mobile-sheet-actions">
         <button class="btn btn-secondary" id="mobileQuickAddCancel">ביטול</button>
@@ -1273,7 +1417,7 @@
           <div class="shortcuts-title" id="shortcutsTitle">Shortcut Command Center</div>
           <div class="shortcuts-subtitle">H לפתיחה/סגירה</div>
         </div>
-        <button class="shortcuts-close" id="shortcutsClose" aria-label="Close shortcuts">×</button>
+        <button class="shortcuts-close" id="shortcutsClose" aria-label="סגירת קיצורי המקלדת">×</button>
       </div>
       <div class="shortcuts-body">
         <div class="shortcuts-section">
@@ -1349,7 +1493,7 @@
           <div class="shortcuts-title" id="guideTitle">Complete Guide & Shortcuts</div>
           <div class="shortcuts-subtitle">H לפתיחה/סגירה</div>
         </div>
-        <button class="shortcuts-close" id="guideClose" aria-label="Close guide">×</button>
+        <button class="shortcuts-close" id="guideClose" aria-label="סגירת המדריך">×</button>
       </div>
       <div class="shortcuts-body">
         <!-- Keyboard Shortcuts Section -->
@@ -1589,8 +1733,8 @@
   </div>
 
   <div class="undo-toast" id="undoToast" role="status" aria-live="polite">
-    <span id="undoToastMsg">Event deleted</span>
-    <button id="undoToastUndo" aria-label="Undo delete">Undo</button>
+    <span id="undoToastMsg">האירוע נמחק</span>
+    <button id="undoToastUndo" aria-label="ביטול המחיקה">ביטול</button>
   </div>
 
   <!-- Command Palette -->
@@ -1598,7 +1742,7 @@
     aria-label="Command Palette">
     <div class="command-palette">
       <div class="command-palette-input-wrap">
-        <input type="text" class="command-palette-input" id="commandPaletteInput"
+        <input type="text" class="command-palette-input" id="commandPaletteInput" aria-label="חיפוש פקודה"
           placeholder="חפש פקודות, אירועים או משימות..." autocomplete="off" />
       </div>
       <div class="command-palette-results" id="commandPaletteResults">
@@ -1630,7 +1774,7 @@
     <button class="pomodoro-mini-close" id="pomodoroMiniClose" aria-label="סגור">×</button>
   </div>
 
-  <script type="module" src="js/main.js"></script>
+  <script type="module" src="js/main.js?v=71"></script>
 
   <!-- Mobile Bottom Navigation Bar -->
   <nav class="mobile-bottom-nav" id="mobileBottomNav" style="display: none;">
@@ -1642,19 +1786,36 @@
       <span class="mobile-nav-pill"><span class="icon mobile-nav-icon" aria-hidden="true">checklist</span></span>
       <span class="mobile-nav-label">משימות</span>
     </button>
-    <button class="mobile-nav-item" data-view="pomodoro" style="--tab-color: hsl(16 90% 55%)">
-      <span class="mobile-nav-pill"><span class="icon mobile-nav-icon" aria-hidden="true">timelapse</span></span>
-      <span class="mobile-nav-label">פומודורו</span>
-    </button>
     <button class="mobile-nav-item" data-view="planner" style="--tab-color: hsl(270 60% 58%)">
       <span class="mobile-nav-pill"><span class="icon mobile-nav-icon" aria-hidden="true">event_note</span></span>
       <span class="mobile-nav-label">מתכנן</span>
     </button>
-    <button class="mobile-nav-item" data-view="calendar" style="--tab-color: hsl(180 60% 42%)">
-      <span class="mobile-nav-pill"><span class="icon mobile-nav-icon" aria-hidden="true">calendar_month</span></span>
-      <span class="mobile-nav-label">לוח</span>
+    <button class="mobile-nav-item" data-view="pomodoro" style="--tab-color: hsl(16 90% 55%)">
+      <span class="mobile-nav-pill"><span class="icon mobile-nav-icon" aria-hidden="true">timelapse</span></span>
+      <span class="mobile-nav-label">פומודורו</span>
+    </button>
+    <button class="mobile-nav-item" data-view="more" style="--tab-color: hsl(180 60% 42%)">
+      <span class="mobile-nav-pill"><span class="icon mobile-nav-icon" aria-hidden="true">more_horiz</span></span>
+      <span class="mobile-nav-label">עוד</span>
     </button>
   </nav>
+
+  <dialog class="app-dialog mobile-more-dialog" id="mobileMoreDialog" aria-labelledby="mobileMoreTitle">
+    <div class="app-dialog__content">
+      <div class="dialog-heading-row">
+        <h2 id="mobileMoreTitle">עוד</h2>
+        <button class="icon-button" id="closeMobileMoreBtn" type="button" aria-label="סגירה">×</button>
+      </div>
+      <div class="more-destinations">
+        <button type="button" data-more-action="exam"><span class="icon" aria-hidden="true">school</span>תקופת מבחנים</button>
+        <button type="button" data-more-action="calendar"><span class="icon" aria-hidden="true">calendar_month</span>לוח שנה</button>
+        <button type="button" data-more-action="settings"><span class="icon" aria-hidden="true">settings</span>הגדרות</button>
+        <button type="button" data-more-action="profile"><span class="icon" aria-hidden="true">account_circle</span>פרופיל</button>
+        <button type="button" data-more-action="sync"><span class="icon" aria-hidden="true">sync</span>סנכרון</button>
+        <button type="button" data-more-action="health"><span class="icon" aria-hidden="true">monitor_heart</span>בריאות התזכורות</button>
+      </div>
+    </div>
+  </dialog>
 
   <!-- Edge Swipe Indicators -->
   <div class="edge-swipe-indicator left"></div>
@@ -1675,19 +1836,19 @@
   <!-- Moved Task Edit Modal -->
   <div class="task-edit-modal" id="taskEditModal">
     <div class="task-edit-card" id="taskEditCard">
-      <input type="text" id="editTaskTitle" placeholder="Task title..." />
-      <textarea id="editTaskContent" placeholder="Add notes..."></textarea>
+      <input type="text" id="editTaskTitle" aria-label="כותרת המשימה" placeholder="כותרת המשימה..." />
+      <textarea id="editTaskContent" aria-label="הערות למשימה" placeholder="הוספת הערות..."></textarea>
 
       <div class="task-edit-section">
-        <div class="task-edit-section-title">Subject</div>
-        <select id="editTaskSubject"
+        <div class="task-edit-section-title">נושא</div>
+        <select id="editTaskSubject" aria-label="נושא המשימה"
           style="padding: 12px 14px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text); outline: none; width: 100%; max-width: 250px; cursor: pointer;">
           <option value="">No Subject</option>
         </select>
       </div>
 
       <div class="task-edit-section">
-        <div class="task-edit-section-title">Priority</div>
+        <div class="task-edit-section-title">עדיפות</div>
         <div class="priority-selector" id="editTaskPriority">
           <div class="priority-option" data-priority="urgent">🔴 Urgent</div>
           <div class="priority-option" data-priority="high">🟠 High</div>
@@ -1715,8 +1876,8 @@
       </div>
 
       <div class="task-edit-section">
-        <div class="task-edit-section-title">Due Date</div>
-        <input type="datetime-local" id="editTaskDue"
+        <div class="task-edit-section-title">מועד</div>
+        <input type="datetime-local" id="editTaskDue" aria-label="מועד המשימה"
           style="padding: 12px 14px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text); outline: none; width: 100%;" />
         <div class="quick-date-options">
           <button class="quick-date-btn" data-action="today">היום</button>
@@ -1728,8 +1889,8 @@
       </div>
 
       <div class="task-edit-section">
-        <div class="task-edit-section-title"><span class="icon" style="font-size:16px;vertical-align:middle">timer</span> Duration</div>
-        <select id="editTaskDuration"
+        <div class="task-edit-section-title"><span class="icon" style="font-size:16px;vertical-align:middle">timer</span> משך</div>
+        <select id="editTaskDuration" aria-label="משך המשימה"
           style="padding: 12px 14px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text); outline: none; width: 100%; max-width: 250px; cursor: pointer;">
           <option value="0">ללא משך</option>
           <option value="15">15 דק׳</option>
@@ -1746,7 +1907,7 @@
       </div>
 
       <div class="task-edit-section">
-        <div class="task-edit-section-title">Recurrence</div>
+        <div class="task-edit-section-title">חזרה</div>
         <div class="quick-recurrence-btns">
           <button type="button" class="quick-recurrence-btn" data-target="edit" data-recurrence="daily">יומי</button>
           <button type="button" class="quick-recurrence-btn" data-target="edit" data-recurrence="weekdays">ימי
@@ -1757,7 +1918,7 @@
           <button type="button" class="quick-recurrence-btn" data-target="edit" data-recurrence="monthly">חודשי</button>
           <button type="button" class="quick-recurrence-btn" data-target="edit" data-recurrence="none">ללא חזרה</button>
         </div>
-        <select id="editTaskRecurrence"
+        <select id="editTaskRecurrence" aria-label="חזרת המשימה"
           style="padding: 12px 14px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text); outline: none; width: 100%; max-width: 250px; cursor: pointer;">
           <option value="none">ללא חזרה</option>
           <option value="daily">יומי</option>
@@ -1770,10 +1931,10 @@
         </select>
         <div class="task-recurrence-custom hidden" id="editTaskRecurrenceCustomWrap"
           style="display: flex; gap: 8px; margin-top: 10px;">
-          <input type="number" id="editTaskRecurrenceCustomValue" min="1" step="1"
+          <input type="number" id="editTaskRecurrenceCustomValue" aria-label="מספר יחידות לחזרה" min="1" step="1"
             style="width: 80px; padding: 10px 12px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text);"
             placeholder="מספר" />
-          <select id="editTaskRecurrenceCustomUnit"
+          <select id="editTaskRecurrenceCustomUnit" aria-label="יחידת החזרה"
             style="padding: 10px 12px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text);">
             <option value="days">ימים</option>
             <option value="weeks">שבועות</option>
@@ -1784,7 +1945,7 @@
       </div>
 
       <div class="task-edit-section">
-        <div class="task-edit-section-title">Reminder</div>
+        <div class="task-edit-section-title">תזכורת</div>
         <div class="quick-reminder-btns">
           <button type="button" class="quick-reminder-btn" data-minutes="1">1
             דקה</button>
@@ -1797,7 +1958,7 @@
           <button type="button" class="quick-reminder-btn" data-minutes="60">שעה</button>
         </div>
         <div class="task-reminder-list" id="editTaskReminderList"></div>
-        <select id="editTaskReminder"
+        <select id="editTaskReminder" aria-label="תזכורת למשימה"
           style="padding: 12px 14px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text); outline: none; width: 100%; max-width: 250px; cursor: pointer;">
           <option value="0">ללא תזכורת</option>
           <option value="1">דקה לפני</option>
@@ -1811,10 +1972,10 @@
         </select>
         <div class="task-reminder-custom hidden" id="editTaskReminderCustomWrap"
           style="display: flex; gap: 8px; margin-top: 10px;">
-          <input type="number" id="editTaskReminderCustomValue" min="1" step="1"
+          <input type="number" id="editTaskReminderCustomValue" aria-label="מספר יחידות לתזכורת" min="1" step="1"
             style="width: 80px; padding: 10px 12px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text);"
             placeholder="מספר" />
-          <select id="editTaskReminderCustomUnit"
+          <select id="editTaskReminderCustomUnit" aria-label="יחידת זמן לתזכורת"
             style="padding: 10px 12px; border: 2px solid var(--border); border-radius: 10px; font-size: 14px; background: var(--input-bg); color: var(--text);">
             <option value="minutes">דקות</option>
             <option value="hours">שעות</option>
@@ -1831,7 +1992,7 @@
         </div>
         <div class="task-checklist" id="editTaskChecklist"></div>
         <div class="checklist-add">
-          <input type="text" id="newChecklistItem" placeholder="Add subtask..." />
+          <input type="text" id="newChecklistItem" aria-label="תת-משימה חדשה" placeholder="הוספת תת-משימה..." />
           <button class="btn btn-primary" id="addChecklistItem" style="padding: 10px 16px;"
             aria-label="הוסף פריט">+</button>
         </div>
@@ -1848,16 +2009,16 @@
           </button>
           <button class="task-action-btn delete" id="deleteTaskBtn" title="Delete" aria-label="מחק משימה"><span class="icon">delete</span></button>
         </div>
-        <button class="btn btn-primary" id="saveTaskBtn">Save</button>
+        <button class="btn btn-primary" id="saveTaskBtn">שמירה</button>
       </div>
     </div>
   </div>
 
   <!-- Mobile Enhancements: Swipe Gestures, Haptic Feedback, Toast Notifications -->
   <script type="module">
-    import { initMobileController } from './js/controllers/mobile.js';
+    import { initMobileController } from './js/controllers/mobile.js?v=71';
   </script>
-  <script src="js/exam-mode.js"></script>
+  <script type="module" src="js/exam-mode.js?v=71"></script>
 </body>
 
 </html>

@@ -4,7 +4,7 @@
   display: none;
 }
 
-@media (max-width: 640px) and (pointer: coarse) {
+@media (max-width: 640px) {
       .shortcuts-grid {
         grid-template-columns: 1fr;
       }
@@ -19,7 +19,7 @@
       }
     }
 
-    @media (max-width: 640px) and (pointer: coarse) {
+    @media (max-width: 640px) {
       /* Extra small screen adjustments (builds on 768px rules) */
 
       .header {
@@ -311,8 +311,8 @@
       }
     }
 
-    @media screen and (max-width: 768px) and (pointer: coarse),
-    (display-mode: standalone) and (max-width: 1024px) and (pointer: coarse) {
+    @media screen and (max-width: 768px),
+    (display-mode: standalone) and (max-width: 1024px) {
 
       /* ===== GLOBAL RESET ===== */
       * {
@@ -1920,7 +1920,7 @@
     }
 
     /* ===== DARK MODE MOBILE ADJUSTMENTS ===== */
-    @media screen and (max-width: 768px) and (pointer: coarse) {
+    @media screen and (max-width: 768px) {
 
       body.dark .event-row,
       body.dark .task-item,
@@ -1975,8 +1975,8 @@
       }
     }
 
-    @media screen and (max-width: 768px) and (pointer: coarse),
-    (display-mode: standalone) and (max-width: 1024px) and (pointer: coarse) {
+    @media screen and (max-width: 768px),
+    (display-mode: standalone) and (max-width: 1024px) {
 
       /* ===== SWIPE CONTAINER SYSTEM ===== */
       .swipe-container {

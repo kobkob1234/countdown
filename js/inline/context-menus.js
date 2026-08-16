@@ -1,6 +1,6 @@
 // ============ CONTEXT MENUS ============
-import { ctx } from '../context.js';
-import { createConfetti } from './confetti.js';
+import { ctx } from '../context.js?v=71';
+import { createConfetti } from './confetti.js?v=71';
 
 const $ = id => document.getElementById(id);
 

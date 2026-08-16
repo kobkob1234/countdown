@@ -21,3 +21,13 @@ countdown-463de-firebase-adminsdk-*.json
 # Environment files
 .env
 .env.local
+
+# Local production data exports
+backups/
+dist/
+test-results/
+playwright-report/
+.firebase/
+firebase-debug.log
+database-debug.log
+ui-debug.log

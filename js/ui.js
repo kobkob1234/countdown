@@ -1,4 +1,4 @@
-import { ctx } from './context.js';
+import { ctx } from './context.js?v=71';
 
 export function initUi() {
   const shortcutsModal = document.getElementById('shortcutsModal');

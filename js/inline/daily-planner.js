@@ -1,4 +1,4 @@
-import { ctx } from '../context.js';
+import { ctx } from '../context.js?v=71';
 
 const $ = id => document.getElementById(id);
 
@@ -7,7 +7,7 @@ const $ = id => document.getElementById(id);
 
 export function initDailyPlanner() {
   // Read dependencies from ctx
-  const { db, ref, set, get, onValue, push, remove, currentUser, escapeHtml,
+  const { db, ref, set, get, onValue, push, remove, update, currentUser, escapeHtml,
           showSystemNotification, showEventAlert, getAudioContext,
           notifiedPlannerBlocks, reminderCheckState,
           getReminderWindow, persistLastCheck,
@@ -31,6 +31,7 @@ export function initDailyPlanner() {
   let plannerReminderTickerHandle = null;
   let plannerReminderCheckInFlight = false;
   let plannerUpdatedAt = 0;
+  let lastCloudBlocks = new Map();
 
   // Storage key
   const STORAGE_KEY = 'dailyPlannerBlocks';
@@ -162,11 +163,52 @@ export function initDailyPlanner() {
   };
 
   // Save blocks to storage
-  const saveBlocksToCloud = (updatedAt) => {
+  const comparableBlock = (block) => {
+    const { updatedAt, revision, ...content } = block || {};
+    return JSON.stringify(content);
+  };
+
+  const prepareBlockForWrite = (block, nowIso) => {
+    const previous = lastCloudBlocks.get(block.id);
+    const changed = !previous || comparableBlock(previous) !== comparableBlock(block);
+    return {
+      ...block,
+      schemaVersion: 2,
+      createdAt: block.createdAt || previous?.createdAt || nowIso,
+      updatedAt: changed ? nowIso : (block.updatedAt || previous?.updatedAt || nowIso),
+      revision: changed ? (Number(previous?.revision) || 0) + 1 : (Number(block.revision || previous?.revision) || 1)
+    };
+  };
+
+  const saveBlocksToCloud = async (updatedAt) => {
     if (!currentUser || typeof db === 'undefined') return;
-    if (typeof ref !== 'function' || typeof set !== 'function') return;
-    const payload = { updatedAt, items: plannerBlocks };
-    set(ref(db, `users/${currentUser}/plannerBlocks`), payload).catch((err) => {
+    if (typeof ref !== 'function' || typeof update !== 'function') return;
+    const nowIso = new Date(updatedAt).toISOString();
+    const nextBlocks = new Map();
+    plannerBlocks = plannerBlocks.map((block) => {
+      const id = block.id || generateId();
+      const prepared = prepareBlockForWrite({ ...block, id }, nowIso);
+      nextBlocks.set(id, prepared);
+      return prepared;
+    });
+
+    const patch = {
+      [`users/${currentUser}/plannerBlocks/schemaVersion`]: 2,
+      [`users/${currentUser}/plannerBlocks/updatedAt`]: updatedAt
+    };
+    for (const [id, block] of nextBlocks) {
+      const previous = lastCloudBlocks.get(id);
+      if (!previous || JSON.stringify(previous) !== JSON.stringify(block)) {
+        patch[`users/${currentUser}/plannerBlocks/items/${id}`] = block;
+      }
+    }
+    for (const id of lastCloudBlocks.keys()) {
+      if (!nextBlocks.has(id)) patch[`users/${currentUser}/plannerBlocks/items/${id}`] = null;
+    }
+
+    update(ref(db), patch).then(() => {
+      lastCloudBlocks = nextBlocks;
+    }).catch((err) => {
       console.warn('[Planner] Cloud save failed:', err);
     });
   };
@@ -238,7 +280,7 @@ export function initDailyPlanner() {
     if (!currentUser || typeof db === 'undefined' || typeof ref !== 'function' || typeof onValue !== 'function') return;
     plannerCloudSyncStarted = true;
     const plannerRef = ref(db, `users/${currentUser}/plannerBlocks`);
-    onValue(plannerRef, (snap) => {
+    onValue(plannerRef, async (snap) => {
       const data = snap.val();
       if (!data) {
         if (plannerBlocks.length > 0) {
@@ -246,15 +288,27 @@ export function initDailyPlanner() {
         }
         return;
       }
-      const items = Array.isArray(data) ? data : (Array.isArray(data.items) ? data.items : []);
+      const legacyItems = Array.isArray(data) ? data : (Array.isArray(data.items) ? data.items : null);
+      const items = (legacyItems ? legacyItems.map((block) => ({ ...block, id: block?.id || generateId() })) : null) || (data.items && typeof data.items === 'object'
+        ? Object.entries(data.items).map(([id, block]) => ({ id, ...(block || {}) }))
+        : []);
       if (!Array.isArray(items)) return;
+      lastCloudBlocks = new Map(items.filter(Boolean).map((block) => [block.id || generateId(), block]));
       const updatedAt = parseUpdatedAt(data.updatedAt);
       const shouldApply = updatedAt > plannerUpdatedAt
         || (updatedAt === 0 && plannerUpdatedAt === 0 && plannerBlocks.length === 0 && items.length > 0);
       if (!shouldApply) return;
       cloudSyncInProgress = true;
       plannerBlocks = items;
-      if (updatedAt === 0) {
+      if (legacyItems) {
+        const migrationUpdatedAt = Date.now();
+        const nowIso = new Date(migrationUpdatedAt).toISOString();
+        plannerBlocks = plannerBlocks.map((block) => prepareBlockForWrite(block, nowIso));
+        const entities = Object.fromEntries(plannerBlocks.map((block) => [block.id, block]));
+        await set(plannerRef, { schemaVersion: 2, updatedAt: migrationUpdatedAt, items: entities });
+        lastCloudBlocks = new Map(plannerBlocks.map((block) => [block.id, block]));
+        saveBlocks({ updatedAt: migrationUpdatedAt, skipCloud: true });
+      } else if (updatedAt === 0) {
         saveBlocks();
       } else {
         saveBlocks({ updatedAt, skipCloud: true });

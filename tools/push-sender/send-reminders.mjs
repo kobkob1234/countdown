@@ -69,7 +69,7 @@ async function main() {
 
   // Cleanup old pushSent records (run occasionally to prevent DB bloat)
   try {
-    await core.cleanupOldPushSent();
+    await core.cleanupOldPushSent({ deadlineAt: Date.now() + 5000 });
   } catch (e) {
     console.warn('Cleanup error:', e);
   }

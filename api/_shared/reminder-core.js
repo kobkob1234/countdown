@@ -16,11 +16,19 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Config read from env (identical env-var names in both environments).
 const TRIGGER_WINDOW_MS = process.env.TRIGGER_WINDOW_MS;
 const DRY_RUN = process.env.DRY_RUN;
-const REMIND_AGAIN_API_URL = (process.env.REMIND_AGAIN_API_URL || '').trim();
+const NOTIFICATION_ACTION_API_URL = String(process.env.NOTIFICATION_ACTION_API_URL || '').trim();
+const ACTION_TOKEN_SECRET = String(
+  process.env.NOTIFICATION_ACTION_TOKEN_SECRET || process.env.VAPID_PRIVATE_KEY || ''
+).trim();
 const REMIND_AGAIN_DELAY_MINUTES = Number.parseInt(process.env.REMIND_AGAIN_DELAY_MINUTES || '10', 10) || 10;
 const REMIND_AGAIN_TOKEN_TTL_MS = 30 * 60 * 1000;        // 30 min (token lifetime)
-const REMIND_AGAIN_QUEUE_TTL_MS = 24 * 60 * 60 * 1000;   // 24 h  (queue item lifetime)
 const REMIND_AGAIN_SENDING_STALE_MS = 3 * 60 * 1000;     // 3 min (recover orphaned 'sending' items)
+const MAX_CONFIGURED_USERS = 2;
+const MAX_SUBSCRIPTIONS_PER_USER = Math.min(
+  Math.max(Number.parseInt(process.env.MAX_PUSH_DEVICES_PER_USER || '5', 10) || 5, 1),
+  5
+);
+const MAX_REMINDER_READ_BYTES = 128 * 1024;
 
 function normalizeAppUrl(input) {
   const u = new URL(input || 'http://localhost/');
@@ -30,18 +38,65 @@ function normalizeAppUrl(input) {
   return u;
 }
 
-const WINDOW_MS = Number.parseInt(TRIGGER_WINDOW_MS || '90000', 10); // default: 90s late-allowed window
+const MAX_CATCH_UP_MS = 15 * 60 * 1000;
+const requestedWindowMs = Number.parseInt(TRIGGER_WINDOW_MS || '120000', 10);
+const WINDOW_MS = Math.min(Math.max(requestedWindowMs || 120000, 60000), MAX_CATCH_UP_MS);
+// At one invocation per minute, a 7.5-second ceiling on a 2 GB Hobby function
+// is 180 GB-hours per 30 days. That leaves half of Vercel's 360 GB-hour allowance
+// for cold starts, health checks, session calls, push tests and maintenance.
+const MAX_RUN_BUDGET_MS = 7500;
+const RUN_BUDGET_MS = Math.min(
+  Math.max(Number.parseInt(process.env.REMINDER_RUN_BUDGET_MS || '6500', 10) || 6500, 3000),
+  MAX_RUN_BUDGET_MS
+);
 const isDryRun = String(DRY_RUN || '').toLowerCase() === 'true';
 
 // Injected by initCore() before runCheck() / cleanupOldPushSent() are called.
 let db = null;
 let webpush = null;
 let APP_URL = normalizeAppUrl('http://localhost/');
+let activeRunDeadline = Infinity;
+let activeReadBytes = 0;
 
 function initCore({ db: database, webpush: wp, appUrl }) {
   db = database;
   webpush = wp;
   APP_URL = normalizeAppUrl(appUrl);
+}
+
+function normalizeUserId(value) {
+  return String(value || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+}
+
+function configuredUserIds() {
+  const targetUser = normalizeUserId(process.env.PUSH_TARGET_USER);
+  if (targetUser) return [targetUser];
+
+  const configured = String(process.env.ALLOWED_USERNAMES || '')
+    .split(',')
+    .map(normalizeUserId)
+    .filter(Boolean);
+  const unique = [...new Set(configured)];
+  if (unique.length !== MAX_CONFIGURED_USERS) {
+    throw new Error('ALLOWED_USERNAMES must contain exactly two unique usernames');
+  }
+  return unique;
+}
+
+async function readReminderPath(path) {
+  const snapshot = await db.ref(path).once('value');
+  const value = snapshot.val();
+  try {
+    activeReadBytes += Buffer.byteLength(JSON.stringify(value ?? null), 'utf8');
+  } catch {
+    activeReadBytes = MAX_REMINDER_READ_BYTES;
+  }
+  return value;
+}
+
+function hasRunCapacity(reserveMs = 1000) {
+  return Date.now() < activeRunDeadline - reserveMs
+    && activeReadBytes <= MAX_REMINDER_READ_BYTES;
 }
 
 function isValidSubscription(sub) {
@@ -66,7 +121,7 @@ function getZoneOffsetMs(dateObj, timeZone = 'Asia/Jerusalem') {
     const hours = Number(match[1]);
     const minutes = Number(match[2] || 0);
     return (hours * 60 + (hours < 0 ? -minutes : minutes)) * 60 * 1000;
-  } catch (e) {
+  } catch {
     // DST-aware fallback for Israel: UTC+2 in winter, UTC+3 in summer
     // Israel DST roughly runs from last Friday of March to last Sunday of October
     const month = dateObj.getMonth(); // 0-indexed
@@ -152,6 +207,28 @@ function parseRecurrenceValue(value) {
   return { type: 'none' };
 }
 
+function addMonthsClamped(date, amount) {
+  const next = new Date(date);
+  const originalDay = next.getDate();
+  next.setDate(1);
+  next.setMonth(next.getMonth() + amount);
+  const lastDay = new Date(next.getFullYear(), next.getMonth() + 1, 0).getDate();
+  next.setDate(Math.min(originalDay, lastDay));
+  return next;
+}
+
+function addYearsClamped(date, amount) {
+  const next = new Date(date);
+  const month = next.getMonth();
+  const day = next.getDate();
+  next.setDate(1);
+  next.setFullYear(next.getFullYear() + amount);
+  next.setMonth(month);
+  const lastDay = new Date(next.getFullYear(), month + 1, 0).getDate();
+  next.setDate(Math.min(day, lastDay));
+  return next;
+}
+
 function getOccurrencesToCheck(baseIso, recurrence, nowMs, maxReminderMs) {
   const parsedRecurrence = parseRecurrenceValue(recurrence);
   const type = parsedRecurrence.type || 'none';
@@ -169,14 +246,14 @@ function getOccurrencesToCheck(baseIso, recurrence, nowMs, maxReminderMs) {
         break;
       case 'weekly': next.setDate(next.getDate() + 7); break;
       case 'biweekly': next.setDate(next.getDate() + 14); break;
-      case 'monthly': next.setMonth(next.getMonth() + 1); break;
-      case 'yearly': next.setFullYear(next.getFullYear() + 1); break;
+      case 'monthly': return addMonthsClamped(next, 1);
+      case 'yearly': return addYearsClamped(next, 1);
       case 'custom':
         if (!parsedRecurrence.interval || !parsedRecurrence.unit) return null;
         if (parsedRecurrence.unit === 'days') next.setDate(next.getDate() + parsedRecurrence.interval);
         else if (parsedRecurrence.unit === 'weeks') next.setDate(next.getDate() + (parsedRecurrence.interval * 7));
-        else if (parsedRecurrence.unit === 'months') next.setMonth(next.getMonth() + parsedRecurrence.interval);
-        else if (parsedRecurrence.unit === 'years') next.setFullYear(next.getFullYear() + parsedRecurrence.interval);
+        else if (parsedRecurrence.unit === 'months') return addMonthsClamped(next, parsedRecurrence.interval);
+        else if (parsedRecurrence.unit === 'years') return addYearsClamped(next, parsedRecurrence.interval);
         else return null;
         break;
       default: return null;
@@ -203,17 +280,17 @@ function formatReminderOffset(minutes) {
   const m = Number(minutes) || 0;
   if (m >= 10080) {
     const weeks = Math.round(m / 10080);
-    return weeks === 1 ? '1 week' : `${weeks} weeks`;
+    return weeks === 1 ? 'שבוע' : `${weeks} שבועות`;
   }
   if (m >= 1440) {
     const days = Math.round(m / 1440);
-    return days === 1 ? '1 day' : `${days} days`;
+    return days === 1 ? 'יום' : `${days} ימים`;
   }
   if (m >= 60) {
     const hours = Math.round(m / 60);
-    return hours === 1 ? '1 hour' : `${hours} hours`;
+    return hours === 1 ? 'שעה' : `${hours} שעות`;
   }
-  return m === 1 ? '1 minute' : `${m} minutes`;
+  return m === 1 ? 'דקה' : `${m} דקות`;
 }
 
 function normalizeTaskReminders(reminders, legacyReminder = null) {
@@ -245,8 +322,8 @@ async function claimOnce(path) {
     // Already sent successfully - skip
     if (cur && cur.status === 'sent') return undefined;
 
-    // Already failed permanently - skip
-    if (cur && cur.status === 'failed') return undefined;
+    // Terminal device states never retry.
+    if (cur && (cur.status === 'invalid-subscription' || cur.status === 'expired')) return undefined;
 
     // Another process claimed it - check if stale
     if (cur && cur.status === 'sending') {
@@ -280,7 +357,7 @@ async function markSent(ref, extra = {}) {
 // Fix #10: Mark as transient (retryable) for 5xx errors, failed only for permanent 4xx
 async function markFailed(ref, statusCode, extra = {}) {
   const isPermanent = statusCode === 404 || statusCode === 410;
-  const status = isPermanent ? 'failed' : 'transient';
+  const status = isPermanent ? 'invalid-subscription' : 'retryable';
   await ref.set({ status, ts: Date.now(), ...extra });
 }
 
@@ -290,34 +367,59 @@ async function markFailed(ref, statusCode, extra = {}) {
 
 /**
  * Write a one-time token to Firebase and return the raw token string.
- * Returns null if REMIND_AGAIN_API_URL is not configured.
+ * Returns null if the server action endpoint is not configured.
  */
-async function issueRemindAgainToken(userId, context = {}) {
-  if (!userId || !REMIND_AGAIN_API_URL) return null;
-  const token = crypto.randomBytes(24).toString('base64url');
-  const tokenHash = crypto.createHash('sha256').update(`remind-again:${token}`).digest('base64url');
-  const now = Date.now();
-  await db.ref(`users/${userId}/remindAgainTokens/${tokenHash}`).set({
-    status: 'pending',
+function buildActionToken(secret, userId, context = {}) {
+  if (!secret || !userId) return null;
+  const tokenScope = JSON.stringify({
     userId,
-    createdAt: now,
-    expiresAt: now + REMIND_AGAIN_TOKEN_TTL_MS,
-    ...context
+    type: String(context.type || ''),
+    taskId: String(context.taskId || ''),
+    subjectId: String(context.subjectId || ''),
+    eventId: String(context.eventId || ''),
+    plannerBlockId: String(context.plannerBlockId || ''),
+    occurrence: String(context.occurrence || ''),
+    baseDedupeKey: String(context.baseDedupeKey || ''),
+    allowedActions: [...(context.allowedActions || ['snooze', 'complete'])].sort()
+  });
+  return crypto.createHmac('sha256', secret)
+    .update(`notification-action:${tokenScope}`)
+    .digest('base64url');
+}
+
+async function issueRemindAgainToken(userId, context = {}) {
+  if (!userId || !NOTIFICATION_ACTION_API_URL || !ACTION_TOKEN_SECRET) return null;
+  // A stable HMAC gives one opaque raw token per user/occurrence. Repeated cron
+  // scans inside the catch-up window therefore reuse the same hashed record
+  // instead of creating up to 15 orphaned tokens for one reminder.
+  const token = buildActionToken(ACTION_TOKEN_SECRET, userId, context);
+  const tokenHash = crypto.createHash('sha256').update(`notification-action:${token}`).digest('base64url');
+  const now = Date.now();
+  await db.ref(`users/${userId}/notificationActionTokens/${tokenHash}`).transaction((current) => {
+    if (current) return;
+    return {
+      status: 'pending',
+      userId,
+      createdAt: now,
+      expiresAt: now + REMIND_AGAIN_TOKEN_TTL_MS,
+      allowedActions: context.allowedActions || ['snooze', 'complete'],
+      ...context
+    };
   });
   return token;
 }
 
 /** Build notification action list, optionally including the snooze button. */
-function buildTaskActions(includeRemindAgain) {
+function buildTaskActions() {
   // The snooze button is ALWAYS offered. With a server token the SW performs a
   // durable server-side snooze; without one it falls back to an in-app (local)
   // snooze. Order matters: most platforms (Android) render only the first 2
   // actions, and the notification body is already tappable to open the app, so
   // "View" is listed last.
   return [
-    { action: 'remind-again-10', title: 'Remind in 10 min' },
-    { action: 'complete', title: 'Done' },
-    { action: 'view', title: 'View' }
+    { action: 'remind-again-10', title: 'הזכר בעוד 10 דקות' },
+    { action: 'complete', title: 'הושלם' },
+    { action: 'view', title: 'פתיחה' }
   ];
 }
 
@@ -332,34 +434,17 @@ function buildUrl(pathname = '/', params = {}) {
   return u.toString();
 }
 
-async function sendToSubscription({ userId, subKey, subscription, payload, dedupeKey, skipGlobalClaim = false }) {
-  // Use per-user claim (not per-subscription) to prevent duplicate notifications
-  // across multiple devices for the same reminder
+async function sendToSubscription({ userId, subKey, subscription, payload, dedupeKey, deadlineAt = Infinity }) {
+  // Delivery is claimed per device. This is essential: one successful device
+  // must never suppress a retry for another device that failed transiently.
   const sentHash = hashKey(dedupeKey);
-  const userSentPath = `users/${userId}/pushSentGlobal/${sentHash}`;
-  const perSubPath = `users/${userId}/pushSent/${subKey}/${sentHash}`;
-
-  let globalRef = null;
-  if (!skipGlobalClaim) {
-    const { committed: globalClaimed, ref: gRef } = await claimOnce(userSentPath);
-    if (!globalClaimed) return { skipped: true };
-    globalRef = gRef;
-  } else {
-    globalRef = db.ref(userSentPath);
-  }
-
-  // Also claim per-subscription path for backward compat / cleanup
+  const perSubPath = `users/${userId}/deliveryAttempts/${sentHash}/${subKey}`;
   const { committed, ref } = await claimOnce(perSubPath);
-  if (!committed) {
-    // Per-sub already sent — mark global as sent too
-    if (!skipGlobalClaim) await markSent(globalRef, { dedupeKey, subKey });
-    return { skipped: true };
-  }
+  if (!committed) return { skipped: true };
 
   if (isDryRun) {
     console.log(`[DRY_RUN] Would send to user=${userId} sub=${subKey.slice(0, 8)}...`);
     await markSent(ref, { dryRun: true, dedupeKey });
-    if (!skipGlobalClaim) await markSent(globalRef, { dryRun: true, dedupeKey, subKey });
     return { ok: true, dryRun: true };
   }
 
@@ -368,6 +453,10 @@ async function sendToSubscription({ userId, subKey, subscription, payload, dedup
   const RETRY_STATUS_CODES = [429, 500, 502, 503, 504];
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    if (Date.now() >= deadlineAt - 1200) {
+      await markFailed(ref, null, { message: 'run_budget_exhausted', dedupeKey, attempts: attempt - 1 });
+      return { ok: false, retryable: true, message: 'run_budget_exhausted' };
+    }
     try {
       await webpush.sendNotification(subscription, JSON.stringify(payload), {
         headers: {
@@ -375,7 +464,6 @@ async function sendToSubscription({ userId, subKey, subscription, payload, dedup
         }
       });
       await markSent(ref, { dedupeKey, attempt });
-      if (!skipGlobalClaim) await markSent(globalRef, { dedupeKey, subKey, attempt });
       if (attempt > 1) {
         console.log(`[push] Success on attempt ${attempt} for user=${userId}`);
       }
@@ -385,7 +473,7 @@ async function sendToSubscription({ userId, subKey, subscription, payload, dedup
       const message = err?.message || String(err);
 
       // Check if this is a retryable error
-      if (RETRY_STATUS_CODES.includes(statusCode) && attempt < MAX_RETRIES) {
+      if (RETRY_STATUS_CODES.includes(statusCode) && attempt < MAX_RETRIES && Date.now() < deadlineAt - 2500) {
         const delay = Math.min(1000 * Math.pow(2, attempt - 1), 10000); // Exponential backoff, max 10s
         console.log(`[push] Retry ${attempt}/${MAX_RETRIES} in ${delay}ms for user=${userId} (status=${statusCode})`);
         await sleep(delay);
@@ -394,7 +482,6 @@ async function sendToSubscription({ userId, subKey, subscription, payload, dedup
 
       // Non-retryable or max retries reached
       await markFailed(ref, statusCode || null, { message, dedupeKey, attempts: attempt });
-      if (!skipGlobalClaim) await markFailed(globalRef, statusCode || null, { message, dedupeKey, subKey, attempts: attempt });
       console.warn(`[push] Failed user=${userId} sub=${subKey.slice(0, 8)}... status=${statusCode || 'unknown'} msg=${message.slice(0, 100)}`);
 
       // Cleanup expired subscriptions (410 Gone / 404 Not Found)
@@ -409,26 +496,21 @@ async function sendToSubscription({ userId, subKey, subscription, payload, dedup
   }
 }
 
-async function sendNotificationToUser(userId, subs, payload, dedupeKey) {
+async function sendNotificationToUser(userId, subs, payload, dedupeKey, deadlineAt = activeRunDeadline) {
   let sentAny = false;
   let skippedAny = false;
   let failed = 0;
   let sent = 0;
 
-  // Claim global lock ONCE per user so we don't spam if this function is called concurrently
   const sentHash = hashKey(dedupeKey);
   const userSentPath = `users/${userId}/pushSentGlobal/${sentHash}`;
-  const { committed: globalClaimed, ref: globalRef } = await claimOnce(userSentPath);
-  
-  if (!globalClaimed) {
-    return { sentAny: false, skippedAny: true, failed: 0, sent: 0 };
-  }
+  const globalRef = db.ref(userSentPath);
 
   // Send to ALL VAPID subscriptions (don't break on first)
   if (subs && subs.length > 0) {
     const results = await Promise.allSettled(
       subs.map(({ subKey, sub }) =>
-        sendToSubscription({ userId, subKey, subscription: sub, payload, dedupeKey, skipGlobalClaim: true })
+        sendToSubscription({ userId, subKey, subscription: sub, payload, dedupeKey, deadlineAt })
       )
     );
     for (const r of results) {
@@ -440,12 +522,16 @@ async function sendNotificationToUser(userId, subs, payload, dedupeKey) {
     }
   }
 
-  if (sentAny) {
-    await markSent(globalRef, { dedupeKey, sentAny: true });
-  } else if (!skippedAny) {
-    // If we failed to send to anything and weren't just skipping dupes, 
-    // remove the global claim so we can retry next minute
-    await globalRef.remove().catch(() => {});
+  // Do not rewrite metrics every minute when every device was already claimed.
+  if (sent > 0 || failed > 0) {
+    await globalRef.set({
+      status: failed > 0 ? 'partial' : 'sent',
+      ts: Date.now(),
+      dedupeKey,
+      sent,
+      failed,
+      skipped: skippedAny
+    }).catch(() => {});
   }
 
   return { sentAny, skippedAny, failed, sent };
@@ -459,17 +545,31 @@ function shouldTrigger(nowMs, targetMs, reminderMinutes) {
   return nowMs >= triggerAt && nowMs < triggerAt + WINDOW_MS;
 }
 
+function lateByMs(nowMs, targetMs, reminderMinutes) {
+  const triggerAt = targetMs - (Number.parseInt(reminderMinutes || '0', 10) || 0) * 60000;
+  return Math.max(0, nowMs - triggerAt);
+}
+
 async function loadUsersWithSubscriptions() {
-  const snap = await db.ref('users').once('value');
-  const users = snap.val() || {};
   const out = [];
-  for (const [userId, userData] of Object.entries(users)) {
-    if (process.env.PUSH_TARGET_USER && userId !== process.env.PUSH_TARGET_USER) continue;
-    const pushSubs = userData?.pushSubscriptions || {};
-    const subs = [];
+  for (const userId of configuredUserIds()) {
+    if (!hasRunCapacity()) break;
+    const pushSubs = await readReminderPath(`users/${userId}/pushSubscriptions`) || {};
+    const subs = Object.entries(pushSubs)
+      .map(([subKey, entry]) => ({ subKey, entry }))
+      .filter(({ entry }) => isValidSubscription(entry?.sub))
+      .sort((a, b) => {
+        const aTs = Number(a.entry?.lastCheckInAt || a.entry?.updatedAt || a.entry?.createdAt) || 0;
+        const bTs = Number(b.entry?.lastCheckInAt || b.entry?.updatedAt || b.entry?.createdAt) || 0;
+        return bTs - aTs;
+      })
+      .slice(0, MAX_SUBSCRIPTIONS_PER_USER)
+      .map(({ subKey, entry }) => ({ subKey, sub: entry.sub }));
     for (const [subKey, entry] of Object.entries(pushSubs)) {
       const sub = entry?.sub;
-      if (isValidSubscription(sub)) subs.push({ subKey, sub });
+      if (!isValidSubscription(sub)) {
+        await db.ref(`users/${userId}/pushSubscriptions/${subKey}`).remove().catch(() => {});
+      }
     }
     if (subs.length === 0) continue;
     out.push({ userId, subs });
@@ -478,39 +578,52 @@ async function loadUsersWithSubscriptions() {
 }
 
 async function loadTasksForUser(userId) {
-  const snap = await db.ref(`users/${userId}/tasks`).once('value');
-  const data = snap.val() || {};
+  const data = await readReminderPath(`users/${userId}/tasks`) || {};
   return Object.entries(data).map(([id, t]) => ({ id, ...(t || {}) }));
 }
 
 async function loadPlannerBlocksForUser(userId) {
-  const snap = await db.ref(`users/${userId}/plannerBlocks`).once('value');
-  const data = snap.val();
+  const data = await readReminderPath(`users/${userId}/plannerBlocks`);
   if (!data) return [];
   if (Array.isArray(data)) return data;
   if (Array.isArray(data.items)) return data.items;
+  if (data.items && typeof data.items === 'object') {
+    return Object.entries(data.items).map(([id, block]) => ({ id, ...(block || {}) }));
+  }
+  if (data.entities && typeof data.entities === 'object') {
+    return Object.entries(data.entities).map(([id, block]) => ({ id, ...(block || {}) }));
+  }
   return [];
 }
 
 async function loadSharedSubjects() {
-  const snap = await db.ref('sharedSubjects').once('value');
-  const data = snap.val() || {};
+  const data = await readReminderPath('sharedSubjects') || {};
   return Object.entries(data).map(([id, s]) => ({ id, ...(s || {}) }));
 }
 
 async function loadSharedEvents() {
-  const snap = await db.ref('events').once('value');
-  const data = snap.val() || {};
+  const data = await readReminderPath('events') || {};
   return Object.entries(data).map(([id, e]) => ({ id, ...(e || {}) }));
 }
 
 async function runCheck() {
   const nowMs = Date.now();
+  const runId = `${nowMs}-${crypto.randomBytes(5).toString('hex')}`;
+  activeRunDeadline = nowMs + RUN_BUDGET_MS;
+  activeReadBytes = 0;
   console.log(`[${new Date(nowMs).toISOString()}] Checking...`);
 
+  await db.ref('operations/reminders/latest').set({
+    runId,
+    status: 'running',
+    startedAt: nowMs,
+    windowMs: WINDOW_MS,
+    expiresAt: nowMs + (7 * 24 * 60 * 60 * 1000)
+  });
+
   const users = await loadUsersWithSubscriptions();
-  const sharedEvents = await loadSharedEvents();
-  const sharedSubjects = await loadSharedSubjects();
+  const sharedEvents = hasRunCapacity() ? await loadSharedEvents() : [];
+  const sharedSubjects = hasRunCapacity() ? await loadSharedSubjects() : [];
 
   // Log subscription details for debugging
   const totalSubs = users.reduce((sum, u) => sum + u.subs.length, 0);
@@ -523,28 +636,30 @@ async function runCheck() {
 
   // Shared events -> all users/subscriptions
   for (const evt of sharedEvents) {
+    if (!hasRunCapacity()) break;
     if (isImportedEvent(evt) && !evt.reminderUserSet) continue;
     const reminderMinutes = Number.parseInt(evt.reminder || '0', 10) || 0;
     const eventTimeMs = parseIsoMillis(evt.date);
     if (!shouldTrigger(nowMs, eventTimeMs, reminderMinutes)) continue;
 
     const offset = formatReminderOffset(reminderMinutes);
+    const isLate = lateByMs(nowMs, eventTimeMs, reminderMinutes) > 120000;
     const dedupeKey = `event|${evt.id}|${evt.date}|${reminderMinutes}`;
 
     // Built per-user so each payload can carry remindAgainUserId — the SW needs
     // it to record an in-app snooze under the right user (no server token).
     for (const { userId, subs } of users) {
       const payload = {
-        title: evt.name || 'Event',
-        body: `Event reminder: Starts in ${offset}`,
+        title: evt.name || 'אירוע',
+        body: `${isLate ? 'תזכורת באיחור · ' : ''}האירוע מתחיל בעוד ${offset}`,
         tag: `event-${evt.id}`,
         dedupeKey,
         url: buildUrl('/', {}),
         requireInteraction: true,
         renotify: true,
         actions: [
-          { action: 'remind-again-10', title: 'Remind in 10 min' },
-          { action: 'view', title: 'View' }
+          { action: 'remind-again-10', title: 'הזכר בעוד 10 דקות' },
+          { action: 'view', title: 'פתיחה' }
         ],
         // Local-snooze context (events have no server token, so the SW snoozes in-app).
         remindKind: 'event',
@@ -553,6 +668,24 @@ async function runCheck() {
         remindAgainOccurrence: evt.date || '',
         remindAgainMinutes: String(REMIND_AGAIN_DELAY_MINUTES)
       };
+      try {
+        const token = await issueRemindAgainToken(userId, {
+          type: 'event',
+          eventId: evt.id,
+          occurrence: evt.date || '',
+          baseDedupeKey: dedupeKey,
+          title: evt.name || 'אירוע',
+          allowedActions: ['snooze'],
+          payload
+        });
+        if (token) Object.assign(payload, {
+          notificationActionToken: token,
+          notificationActionEndpoint: NOTIFICATION_ACTION_API_URL,
+          notificationActionUserId: userId
+        });
+      } catch (error) {
+        console.warn('[notification-action] Failed to issue event token:', error.message);
+      }
       const res = await sendNotificationToUser(userId, subs, payload, dedupeKey);
       if (res.sentAny) sent += res.sent;
       else if (res.skippedAny) skipped += 1;
@@ -562,8 +695,10 @@ async function runCheck() {
 
   // Per-user tasks -> user subscriptions only
   for (const { userId, subs } of users) {
+    if (!hasRunCapacity()) break;
     const tasks = await loadTasksForUser(userId);
     for (const task of tasks) {
+      if (!hasRunCapacity()) break;
       if (task.completed && !task.recurrence) continue;
       const reminderMinutesList = normalizeTaskReminders(task.reminders, task.reminder);
       if (!reminderMinutesList.length) continue;
@@ -572,6 +707,7 @@ async function runCheck() {
       const occurrencesToCheck = getOccurrencesToCheck(task.dueDate, task.recurrence, nowMs, maxReminderMs);
 
       for (const occurrenceDate of occurrencesToCheck) {
+        if (!hasRunCapacity()) break;
         const dueMs = occurrenceDate.getTime();
         const dueDateIso = occurrenceDate.toISOString();
         
@@ -580,12 +716,14 @@ async function runCheck() {
         }
 
         for (const reminderMinutes of reminderMinutesList) {
+          if (!hasRunCapacity()) break;
           if (!shouldTrigger(nowMs, dueMs, reminderMinutes)) continue;
 
           const offset = formatReminderOffset(reminderMinutes);
+          const isLate = lateByMs(nowMs, dueMs, reminderMinutes) > 120000;
           const dedupeKey = `task|${userId}|${task.id}|${dueDateIso}|${reminderMinutes}`;
 
-        // Issue a one-time remind-again token (no-op if REMIND_AGAIN_API_URL not set)
+        // Issue a one-time notification-action token (no-op if the endpoint is not configured).
         let remindAgainToken = null;
         try {
           remindAgainToken = await issueRemindAgainToken(userId, {
@@ -601,8 +739,8 @@ async function runCheck() {
         }
 
         const payload = {
-          title: task.title || 'Task',
-          body: (task.recurrence ? 'Recurring task reminder: ' : 'Task reminder: ') + `Due in ${offset}`,
+          title: task.title || 'משימה',
+          body: `${isLate ? 'תזכורת באיחור · ' : ''}${task.recurrence ? 'משימה חוזרת' : 'משימה'} בעוד ${offset}`,
           tag: `task-${task.id}-${reminderMinutes}`,
           dedupeKey,
           url: buildUrl('/', {}),
@@ -618,8 +756,9 @@ async function runCheck() {
           remindAgainOccurrence: dueDateIso,
           remindAgainMinutes: String(REMIND_AGAIN_DELAY_MINUTES),
           ...(remindAgainToken ? {
-            remindAgainToken,
-            remindAgainEndpoint: REMIND_AGAIN_API_URL,
+            notificationActionToken: remindAgainToken,
+            notificationActionEndpoint: NOTIFICATION_ACTION_API_URL,
+            notificationActionUserId: userId,
             remindAgainSubjectId: ''
           } : {})
         };
@@ -635,8 +774,10 @@ async function runCheck() {
 
   // Per-user planner blocks -> user subscriptions only
   for (const { userId, subs } of users) {
+    if (!hasRunCapacity()) break;
     const blocks = await loadPlannerBlocksForUser(userId);
     for (const block of blocks) {
+      if (!hasRunCapacity()) break;
       if (!block || block.completed) continue;
       const reminderMinutes = Number.parseInt(block.reminder || '0', 10) || 0;
       if (!reminderMinutes) continue;
@@ -646,9 +787,10 @@ async function runCheck() {
       const blockKey = block.id || hashKey(`${block.title || ''}|${block.date || ''}|${block.start || ''}`);
       const whenStr = formatPlannerWhen(startMs);
       const title = block.title || 'פעילות';
+      const isLate = lateByMs(nowMs, startMs, reminderMinutes) > 120000;
       const body = whenStr
-        ? `Planner reminder: ${whenStr}`
-        : `Planner reminder: מתחיל בקרוב`;
+        ? `${isLate ? 'תזכורת באיחור · ' : ''}${whenStr}`
+        : `${isLate ? 'תזכורת באיחור · ' : ''}מתחיל בקרוב`;
       const dedupeKey = `planner|${userId}|${blockKey}|${block.startAt || block.date || ''}|${block.start || ''}|${reminderMinutes}`;
       const payload = {
         title,
@@ -659,8 +801,8 @@ async function runCheck() {
         requireInteraction: true,
         renotify: true,
         actions: [
-          { action: 'remind-again-10', title: 'Remind in 10 min' },
-          { action: 'view', title: 'View' }
+          { action: 'remind-again-10', title: 'הזכר בעוד 10 דקות' },
+          { action: 'view', title: 'פתיחה' }
         ],
         // Local-snooze context (planner blocks have no server token).
         remindKind: 'planner',
@@ -669,6 +811,24 @@ async function runCheck() {
         remindAgainOccurrence: block.startAt || block.date || '',
         remindAgainMinutes: String(REMIND_AGAIN_DELAY_MINUTES)
       };
+      try {
+        const token = await issueRemindAgainToken(userId, {
+          type: 'planner',
+          plannerBlockId: blockKey,
+          occurrence: block.startAt || block.date || '',
+          baseDedupeKey: dedupeKey,
+          title,
+          allowedActions: ['snooze'],
+          payload
+        });
+        if (token) Object.assign(payload, {
+          notificationActionToken: token,
+          notificationActionEndpoint: NOTIFICATION_ACTION_API_URL,
+          notificationActionUserId: userId
+        });
+      } catch (error) {
+        console.warn('[notification-action] Failed to issue planner token:', error.message);
+      }
 
       const res = await sendNotificationToUser(userId, subs, payload, dedupeKey);
       if (res.sentAny) sent += res.sent;
@@ -679,12 +839,14 @@ async function runCheck() {
 
   // Shared subject tasks -> send to owner and all shared users
   for (const subject of sharedSubjects) {
+    if (!hasRunCapacity()) break;
     const subjectTasks = subject.tasks || {};
     const owner = subject.owner;
     const members = subject.members || {};
     const allUsers = [owner, ...Object.keys(members)].filter(Boolean);
 
     for (const [taskId, task] of Object.entries(subjectTasks)) {
+      if (!hasRunCapacity()) break;
       if (!task || (task.completed && !task.recurrence)) continue;
       const reminderMinutesList = normalizeTaskReminders(task.reminders, task.reminder);
       if (!reminderMinutesList.length) continue;
@@ -693,6 +855,7 @@ async function runCheck() {
       const occurrencesToCheck = getOccurrencesToCheck(task.dueDate, task.recurrence, nowMs, maxReminderMs);
 
       for (const occurrenceDate of occurrencesToCheck) {
+        if (!hasRunCapacity()) break;
         const dueMs = occurrenceDate.getTime();
         const sharedDueDateIso = occurrenceDate.toISOString();
         
@@ -701,11 +864,14 @@ async function runCheck() {
         }
 
         for (const reminderMinutes of reminderMinutesList) {
+          if (!hasRunCapacity()) break;
           if (!shouldTrigger(nowMs, dueMs, reminderMinutes)) continue;
 
           const offset = formatReminderOffset(reminderMinutes);
+          const isLate = lateByMs(nowMs, dueMs, reminderMinutes) > 120000;
           // Send to each user who has active access to this shared subject
         for (const userId of allUsers) {
+          if (!hasRunCapacity()) break;
           // Verify user still has access (owner always has access, members must be active)
           if (userId !== owner) {
             const memberEntry = members[userId];
@@ -734,8 +900,8 @@ async function runCheck() {
           }
 
           const payload = {
-            title: task.title || 'Task',
-            body: `Shared task reminder: Due in ${offset}`,
+            title: task.title || 'משימה משותפת',
+            body: `${isLate ? 'תזכורת באיחור · ' : ''}משימה משותפת בעוד ${offset}`,
             tag: `shared-task-${taskId}-${reminderMinutes}`,
             dedupeKey,
             url: buildUrl('/', {}),
@@ -752,8 +918,9 @@ async function runCheck() {
             remindAgainOccurrence: sharedDueDateIso,
             remindAgainMinutes: String(REMIND_AGAIN_DELAY_MINUTES),
             ...(remindAgainToken ? {
-              remindAgainToken,
-              remindAgainEndpoint: REMIND_AGAIN_API_URL
+              notificationActionToken: remindAgainToken,
+              notificationActionEndpoint: NOTIFICATION_ACTION_API_URL,
+              notificationActionUserId: userId
             } : {})
           };
           const res = await sendNotificationToUser(userId, userEntry.subs, payload, dedupeKey);
@@ -766,21 +933,50 @@ async function runCheck() {
     } // end subjectTasks loop
   } // end sharedSubjects loop
 
-  // Process remind-again queue (token-based snoozes via api/remind-again.js)
-  const raResult = await processRemindAgainQueue(users, nowMs);
-  sent += raResult.sent;
-  skipped += raResult.skipped;
-  failed += raResult.failed;
+  // Process the legacy remind-again queue for one-release compatibility.
+  if (hasRunCapacity()) {
+    const raResult = await processRemindAgainQueue(users, nowMs);
+    sent += raResult.sent;
+    skipped += raResult.skipped;
+    failed += raResult.failed;
+  }
 
   // Process the generic snooze queue (written DIRECTLY by the service worker
   // when "remind in 10 min" is tapped — re-sends the captured payload, so the
   // snooze works for any reminder kind without ever opening the app).
-  const sqResult = await processSnoozeQueue(users, nowMs);
-  sent += sqResult.sent;
-  skipped += sqResult.skipped;
-  failed += sqResult.failed;
+  if (hasRunCapacity()) {
+    const sqResult = await processSnoozeQueue(users, nowMs);
+    sent += sqResult.sent;
+    skipped += sqResult.skipped;
+    failed += sqResult.failed;
+  }
 
+  const finishedAt = Date.now();
+  const result = {
+    runId,
+    status: finishedAt >= activeRunDeadline - 1000
+      ? 'budget-exhausted'
+      : activeReadBytes > MAX_REMINDER_READ_BYTES
+        ? 'data-budget-exhausted'
+        : 'ok',
+    startedAt: nowMs,
+    finishedAt,
+    durationMs: finishedAt - nowMs,
+    sent,
+    skipped,
+    failed,
+    subscriptions: totalSubs,
+    windowMs: WINDOW_MS,
+    dataReadBytes: activeReadBytes,
+    dataReadBudgetBytes: MAX_REMINDER_READ_BYTES,
+    expiresAt: finishedAt + (7 * 24 * 60 * 60 * 1000)
+  };
+  await db.ref().update({
+    'operations/reminders/latest': result,
+    [`operations/reminders/runs/${runId}`]: result
+  });
   console.log(`[${new Date().toISOString()}] Result: Sent ${sent}, Skipped ${skipped}, Failed ${failed}`);
+  return result;
 }
 
 // ============================================
@@ -795,11 +991,12 @@ async function processSnoozeQueue(users, nowMs) {
   const TERMINAL_KEEP_MS = 60 * 60 * 1000; // tidy up sent/expired items after 1h
 
   for (const { userId, subs } of users) {
-    const snap = await db.ref(`users/${userId}/snoozeQueue`).once('value');
-    const items = snap.val() || {};
+    if (!hasRunCapacity()) break;
+    const items = await readReminderPath(`users/${userId}/snoozeQueue`) || {};
 
     // Recover items stuck in 'sending' from a crashed prior run.
     for (const [id, item] of Object.entries(items)) {
+      if (!hasRunCapacity()) break;
       if (!item || item.status !== 'sending') continue;
       const updatedAt = Number(item.updatedAt) || 0;
       if (updatedAt && (nowMs - updatedAt) <= REMIND_AGAIN_SENDING_STALE_MS) continue;
@@ -812,6 +1009,7 @@ async function processSnoozeQueue(users, nowMs) {
     }
 
     for (const [id, item] of Object.entries(items)) {
+      if (!hasRunCapacity()) break;
       if (!item) continue;
       const itemRef = db.ref(`users/${userId}/snoozeQueue/${id}`);
 
@@ -861,6 +1059,25 @@ async function processSnoozeQueue(users, nowMs) {
       // Unique dedupe key so this re-send isn't suppressed by the original.
       const dedupeKey = `snooze|${userId}|${id}`;
       payload.dedupeKey = dedupeKey;
+      try {
+        const nextToken = await issueRemindAgainToken(userId, {
+          type: current.type || payload.remindKind || 'notification',
+          eventId: payload.eventId || '',
+          plannerBlockId: payload.remindAgainTaskId || '',
+          occurrence: payload.remindAgainOccurrence || '',
+          baseDedupeKey: dedupeKey,
+          title: payload.title || 'תזכורת',
+          allowedActions: ['snooze'],
+          payload: { ...payload }
+        });
+        if (nextToken) Object.assign(payload, {
+          notificationActionToken: nextToken,
+          notificationActionEndpoint: NOTIFICATION_ACTION_API_URL,
+          notificationActionUserId: userId
+        });
+      } catch (error) {
+        console.warn('[notification-action] Failed to issue follow-up snooze token:', error.message);
+      }
 
       const res = await sendNotificationToUser(userId, subs, payload, dedupeKey);
       if (res.sentAny || res.skippedAny) {
@@ -881,18 +1098,19 @@ async function processSnoozeQueue(users, nowMs) {
 
 // ============================================
 // Remind-Again Queue Processor
-// Reads Firebase remindAgainQueue written by api/remind-again.js
-// and sends snoozed notifications via VAPID web-push.
+// Reads legacy Firebase remindAgainQueue records and sends snoozed
+// notifications via VAPID web-push. New actions use snoozeQueue instead.
 // ============================================
 async function processRemindAgainQueue(users, nowMs) {
   let sent = 0, skipped = 0, failed = 0;
 
   for (const { userId, subs } of users) {
-    const queueSnap = await db.ref(`users/${userId}/remindAgainQueue`).once('value');
-    const queueItems = queueSnap.val() || {};
+    if (!hasRunCapacity()) break;
+    const queueItems = await readReminderPath(`users/${userId}/remindAgainQueue`) || {};
 
     // Recover any items stuck in 'sending' from a crashed prior run
     for (const [queueId, item] of Object.entries(queueItems)) {
+      if (!hasRunCapacity()) break;
       if (!item || item.status !== 'sending') continue;
       const updatedAt = Number(item.updatedAt) || 0;
       if (!updatedAt || (nowMs - updatedAt) <= REMIND_AGAIN_SENDING_STALE_MS) continue;
@@ -905,6 +1123,7 @@ async function processRemindAgainQueue(users, nowMs) {
     }
 
     for (const [queueId, item] of Object.entries(queueItems)) {
+      if (!hasRunCapacity()) break;
       if (!item || item.status !== 'pending') continue;
 
       const dueAt = Number(item.dueAt) || 0;
@@ -935,11 +1154,9 @@ async function processRemindAgainQueue(users, nowMs) {
       let task = null;
       try {
         if (currentItem.type === 'shared-task' && currentItem.subjectId && currentItem.taskId) {
-          const snap = await db.ref(`sharedSubjects/${currentItem.subjectId}/tasks/${currentItem.taskId}`).once('value');
-          task = snap.val();
+          task = await readReminderPath(`sharedSubjects/${currentItem.subjectId}/tasks/${currentItem.taskId}`);
         } else if (currentItem.taskId) {
-          const snap = await db.ref(`users/${userId}/tasks/${currentItem.taskId}`).once('value');
-          task = snap.val();
+          task = await readReminderPath(`users/${userId}/tasks/${currentItem.taskId}`);
         }
       } catch (e) {
         console.warn('[remind-again] Failed to load task:', e.message);
@@ -995,9 +1212,9 @@ async function processRemindAgainQueue(users, nowMs) {
         remindAgainOccurrence: occurrenceKey,
         remindAgainMinutes: String(REMIND_AGAIN_DELAY_MINUTES),
         ...(remindAgainToken ? {
-          remindAgainToken,
-          remindAgainEndpoint: REMIND_AGAIN_API_URL,
-          remindAgainUserId: userId
+          notificationActionToken: remindAgainToken,
+          notificationActionEndpoint: NOTIFICATION_ACTION_API_URL,
+          notificationActionUserId: userId
         } : {})
       };
 
@@ -1027,47 +1244,119 @@ async function processRemindAgainQueue(users, nowMs) {
   return { sent, skipped, failed };
 }
 
-async function cleanupOldPushSent() {
-  // Clean up pushSent and pushSentGlobal records older than 7 days
-  const CLEANUP_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-  const cutoffTs = Date.now() - CLEANUP_AGE_MS;
+async function cleanupOldPushSent({ deadlineAt = Date.now() + 3000 } = {}) {
+  const CLEANUP_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+  const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+  const CLEANUP_LEASE_STALE_MS = 15 * 60 * 1000;
+  const MAX_DELETES_PER_RUN = 600;
+  const now = Date.now();
+  const cutoffTs = now - CLEANUP_AGE_MS;
+  if (now >= deadlineAt - 1000) return { skipped: true, reason: 'run_budget' };
+
+  const leaseRef = db.ref('operations/reminders/maintenance/cleanup');
+  const lease = await leaseRef.transaction((current) => {
+    const completedAt = Number(current?.completedAt) || 0;
+    const startedAt = Number(current?.startedAt) || 0;
+    if (completedAt && now - completedAt < CLEANUP_INTERVAL_MS) return;
+    if (current?.status === 'running' && startedAt && now - startedAt < CLEANUP_LEASE_STALE_MS) return;
+    return { status: 'running', startedAt: now };
+  });
+  if (!lease.committed) return { skipped: true, reason: 'not_due' };
+
+  const deletes = {};
+  let truncated = false;
+  const queueDelete = (path) => {
+    if (Object.keys(deletes).length >= MAX_DELETES_PER_RUN) {
+      truncated = true;
+      return false;
+    }
+    deletes[path] = null;
+    return true;
+  };
+  const outOfTime = () => Date.now() >= deadlineAt - 1000;
 
   try {
-    const usersSnap = await db.ref('users').once('value');
-    const users = usersSnap.val() || {};
-    let cleaned = 0;
+    for (const userId of configuredUserIds()) {
+      if (outOfTime() || truncated) break;
+      const nestedCollections = ['pushSent', 'deliveryAttempts'];
+      for (const collection of nestedCollections) {
+        if (outOfTime() || truncated) break;
+        const snapshot = await db.ref(`users/${userId}/${collection}`).once('value');
+        for (const [parentKey, records] of Object.entries(snapshot.val() || {})) {
+          for (const [recordKey, record] of Object.entries(records || {})) {
+            if (Number(record?.ts) && Number(record.ts) < cutoffTs) {
+              if (!queueDelete(`users/${userId}/${collection}/${parentKey}/${recordKey}`)) break;
+            }
+          }
+          if (truncated) break;
+        }
+      }
 
-    for (const [userId, userData] of Object.entries(users)) {
-      // Clean per-subscription records
-      const pushSent = userData?.pushSent || {};
-      for (const [subKey, records] of Object.entries(pushSent)) {
-        for (const [recordKey, record] of Object.entries(records || {})) {
-          if (record?.ts && record.ts < cutoffTs) {
-            await db.ref(`users/${userId}/pushSent/${subKey}/${recordKey}`).remove().catch((e) => {
-              console.warn('[cleanup] Failed to remove sent record:', e.message);
-            });
-            cleaned++;
+      const directCollections = [
+        'pushSentGlobal',
+        'notificationActionTokens',
+        'remindAgainTokens',
+        'snoozeQueue',
+        'remindAgainQueue'
+      ];
+      for (const collection of directCollections) {
+        if (outOfTime() || truncated) break;
+        const snapshot = await db.ref(`users/${userId}/${collection}`).once('value');
+        for (const [recordKey, record] of Object.entries(snapshot.val() || {})) {
+          const terminalAt = Number(record?.usedAt || record?.updatedAt || record?.ts) || 0;
+          const expired = Number(record?.expiresAt) > 0 && Number(record.expiresAt) < now;
+          const oldTerminal = terminalAt > 0 && terminalAt < cutoffTs;
+          if (expired || oldTerminal) {
+            if (!queueDelete(`users/${userId}/${collection}/${recordKey}`)) break;
           }
         }
       }
-      // Clean global per-user records
-      const pushSentGlobal = userData?.pushSentGlobal || {};
-      for (const [recordKey, record] of Object.entries(pushSentGlobal)) {
-        if (record?.ts && record.ts < cutoffTs) {
-          await db.ref(`users/${userId}/pushSentGlobal/${recordKey}`).remove().catch((e) => {
-            console.warn('[cleanup] Failed to remove global sent record:', e.message);
-          });
-          cleaned++;
+    }
+
+    for (const path of ['operations/reminders/runs', 'operations/pushTests', 'operations/pushTestRateLimits']) {
+      if (outOfTime() || truncated) break;
+      const snapshot = await db.ref(path).once('value');
+      for (const [id, record] of Object.entries(snapshot.val() || {})) {
+        if (Number(record?.expiresAt) > 0 && Number(record.expiresAt) < now) {
+          if (!queueDelete(`${path}/${id}`)) break;
         }
       }
     }
 
-    if (cleaned > 0) {
-      console.log(`[cleanup] Removed ${cleaned} old pushSent records`);
-    }
+    const cleaned = Object.keys(deletes).length;
+    if (cleaned > 0) await db.ref().update(deletes);
+    await leaseRef.set({
+      status: outOfTime() ? 'budget-exhausted' : 'ok',
+      startedAt: now,
+      completedAt: Date.now(),
+      cleaned,
+      truncated
+    });
+    if (cleaned > 0) console.log(`[cleanup] Removed ${cleaned} expired operational records`);
+    return { skipped: false, cleaned, truncated };
   } catch (e) {
-    console.warn('[cleanup] Error cleaning pushSent:', e.message);
+    await leaseRef.set({ status: 'failed', startedAt: now, completedAt: Date.now() }).catch(() => {});
+    console.warn('[cleanup] Error cleaning reminder records:', e.message);
+    return { skipped: false, cleaned: 0, error: true };
   }
 }
 
-module.exports = { initCore, runCheck, cleanupOldPushSent };
+module.exports = {
+  initCore,
+  runCheck,
+  cleanupOldPushSent,
+  _test: {
+    addMonthsClamped,
+    getOccurrencesToCheck,
+    parsePlannerStart,
+    sendNotificationToUser,
+    shouldTrigger,
+    windowMs: WINDOW_MS,
+    runBudgetMs: RUN_BUDGET_MS,
+    maxRunBudgetMs: MAX_RUN_BUDGET_MS,
+    maxConfiguredUsers: MAX_CONFIGURED_USERS,
+    maxSubscriptionsPerUser: MAX_SUBSCRIPTIONS_PER_USER,
+    maxReminderReadBytes: MAX_REMINDER_READ_BYTES,
+    buildActionToken
+  }
+};

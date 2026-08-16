@@ -1,7 +1,7 @@
 
-import { AppState } from '../state.js';
-import { isEditableTarget } from '../utils.js';
-import { forceAllSyncReady } from '../sync.js';
+import { AppState } from '../state.js?v=71';
+import { isEditableTarget } from '../utils.js?v=71';
+import { forceAllSyncReady } from '../sync.js?v=71';
 
 export function initMobileController() {
     // ===== Mobile Detection =====

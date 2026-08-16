@@ -1,5 +1,5 @@
-import { ctx } from './context.js';
-import { toDateKey } from './utils.js';
+import { ctx } from './context.js?v=71';
+import { toDateKey } from './utils.js?v=71';
 
 export function initCalendar() {
   const calendarGrid = document.getElementById('calendarGrid');

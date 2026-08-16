@@ -1,7 +1,9 @@
 {
-  "name": "Shared Event Countdowns",
-  "short_name": "Countdowns",
-  "gcm_sender_id": "103953800507",
+  "name": "הספירות והמשימות שלנו",
+  "short_name": "הספירות שלנו",
+  "description": "ספירות משותפות, משימות פרטיות ותזכורות",
+  "lang": "he",
+  "dir": "rtl",
   "start_url": ".",
   "scope": ".",
   "display": "standalone",

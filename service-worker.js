@@ -1,5 +1,5 @@
 // Bump cache version when precache list or fetch strategy changes
-const CACHE_NAME = 'countdown-push-v69';
+const CACHE_NAME = 'countdown-push-v71';
 const NOTIFY_DEDUPE_CACHE = 'countdown-notify-dedupe-v1';
 const NOTIFY_DEDUPE_TTL_MS = 1000 * 60 * 60 * 24 * 7;
 const PENDING_SUB_DB = 'countdown-pending-sub';
@@ -8,10 +8,6 @@ const PENDING_SNOOZE_DB = 'countdown-pending-snooze';
 const PENDING_SNOOZE_STORE = 'snoozes';
 const PENDING_SNOOZE_TTL_MS = 1000 * 60 * 30; // give up after 30min — token would expire anyway
 const SNOOZE_SYNC_TAG = 'remind-again-retry';
-// Firebase Realtime DB — the SW records a snooze directly here (users/<uid>/snoozeQueue)
-// so the cron re-sends it as a push. This is how "remind in 10 min" works WITHOUT
-// ever opening the app. Rules allow unauthenticated writes under users/* (same as the client).
-const REMIND_AGAIN_DB_URL = 'https://countdown-463de-default-rtdb.firebaseio.com';
 const CACHE_URLS = [
   './',
   './manifest.webmanifest',
@@ -23,6 +19,7 @@ const CACHE_URLS = [
   './css/mobile.css',
   './css/exam.css',
   './css/settings.css',
+  './css/components.css',
   './js/context.js',
   './js/events.js',
   './js/tasks.js',
@@ -32,8 +29,9 @@ const CACHE_URLS = [
   './js/state.js',
   './js/utils.js',
   './js/firebase-config.js',
+  './js/runtime-config.js',
   './js/auth.js',
-  './js/notifications.js',
+  './js/notification-health.js',
   './js/sync.js',
   './js/exam-mode.js',
   './js/controllers/mobile.js',
@@ -167,7 +165,7 @@ async function listPendingSnoozes() {
   }
 }
 
-async function postSnooze(endpoint, payload) {
+async function postNotificationAction(endpoint, payload) {
   const res = await fetch(endpoint, {
     method: 'POST',
     mode: 'cors',
@@ -177,7 +175,7 @@ async function postSnooze(endpoint, payload) {
   if (!res.ok) {
     // 409 = token already used/expired — pointless to retry, treat as terminal.
     const terminal = res.status === 409 || res.status === 400;
-    const err = new Error(`remind-again POST returned ${res.status}`);
+    const err = new Error(`notification action returned ${res.status}`);
     err.terminal = terminal;
     throw err;
   }
@@ -202,7 +200,7 @@ async function flushPendingSnoozes() {
       continue;
     }
     try {
-      await postSnooze(record.endpoint, record.payload);
+      await postNotificationAction(record.endpoint, record.payload);
       await deletePendingSnooze(record.id);
       flushed++;
     } catch (err) {
@@ -285,7 +283,6 @@ async function cleanupExpiredDedupeEntries() {
 }
 
 self.addEventListener('install', (event) => {
-  self.skipWaiting();
   // Pre-cache essential files (per-file so one failure doesn't break all)
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME);
@@ -299,6 +296,12 @@ self.addEventListener('install', (event) => {
   })());
 });
 
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
+
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     Promise.all([
@@ -306,7 +309,7 @@ self.addEventListener('activate', (event) => {
         // Notify all clients that a new version is available
         const allClients = await self.clients.matchAll({ type: 'window' });
         for (const client of allClients) {
-          client.postMessage({ type: 'sw-updated', cacheName: CACHE_NAME });
+          client.postMessage({ type: 'sw-update-available', cacheName: CACHE_NAME });
         }
       }),
       // Clean up old caches
@@ -361,7 +364,8 @@ self.addEventListener('fetch', (event) => {
       }
     }
 
-    // Cache-first for static assets (JS/CSS/manifest), with background refresh
+    // Network-first for executable/versioned assets. Cache-first can combine a
+    // fresh HTML shell with stale modules and leave the navigation uninitialised.
     const isStaticAsset =
       req.destination === 'script' ||
       req.destination === 'style' ||
@@ -369,15 +373,16 @@ self.addEventListener('fetch', (event) => {
 
     if (isStaticAsset) {
       const cached = await caches.match(req);
-      const fetchPromise = fetch(req).then(async (res) => {
+      try {
+        const res = await fetch(req);
         if (res && res.ok) {
           const cache = await caches.open(CACHE_NAME);
           cache.put(req, res.clone()).catch(() => { });
         }
         return res;
-      }).catch(() => null);
-
-      return cached || (await fetchPromise);
+      } catch {
+        return cached || Response.error();
+      }
     }
 
     // Cache-first for images
@@ -539,8 +544,8 @@ self.addEventListener('push', (event) => {
       actions: Array.isArray(actions) && actions.length
         ? actions
         : [
-          { action: 'view', title: 'View' },
-          { action: 'complete', title: 'Done' }
+          { action: 'view', title: 'פתיחה' },
+          { action: 'complete', title: 'הושלם' }
         ]
     };
 
@@ -548,74 +553,11 @@ self.addEventListener('push', (event) => {
   })());
 });
 
-// Handle the "remind me in 10 minutes" action for an in-app notification
-// (one without a server snooze token). The snooze is recorded DIRECTLY in
-// Firebase (users/<uid>/snoozeQueue) so the existing cron re-sends it as a
-// push — the app is NEVER opened. On write failure it's queued for
-// Background-Sync retry (still no app open).
-async function handleLocalRemindAgain(raw, notification, completeUrl, url) {
+// Legacy in-app notifications may not carry a server action token. In that
+// case we only hand off to an already-open authenticated client; the service
+// worker never writes to Firebase directly.
+async function handoffLocalRemindAgain(raw, notification) {
   const minutes = Number.parseInt(raw.minutes || raw.remindAgainMinutes, 10) || 10;
-  const userId = String(raw.remindAgainUserId || raw.userId || '').trim();
-  const now = Date.now();
-
-  // Rebuild a self-contained payload the cron can re-push verbatim, so the
-  // re-fired notification keeps its action buttons + metadata (re-snooze, Done).
-  const actions = (Array.isArray(notification && notification.actions) && notification.actions.length)
-    ? notification.actions.map((a) => ({ action: a.action, title: a.title }))
-    : [{ action: 'remind-again-10', title: 'Remind in 10 min' }, { action: 'view', title: 'View' }];
-
-  const repushPayload = {
-    title: (notification && notification.title) || raw.title || 'תזכורת',
-    body: (notification && notification.body) || raw.body || '',
-    icon: (notification && notification.icon) || new URL('./icon-192.png', self.location.origin).href,
-    tag: (notification && notification.tag) || `snooze-${userId || 'x'}-${now}`,
-    requireInteraction: true,
-    renotify: true,
-    url: url || self.registration.scope || './',
-    completeUrl: completeUrl || null,
-    actions,
-    remindKind: raw.remindKind || 'task',
-    remindAgainUserId: userId,
-    remindAgainTaskId: raw.remindAgainTaskId || raw.taskId || '',
-    remindAgainSubjectId: raw.remindAgainSubjectId || '',
-    remindAgainOccurrence: raw.remindAgainOccurrence || raw.occurrence || '',
-    remindAgainMinutes: String(minutes),
-    eventId: raw.eventId || ''
-  };
-
-  const queueItem = {
-    status: 'pending',
-    dueAt: now + minutes * 60000,
-    expiresAt: now + 24 * 60 * 60 * 1000,
-    requestedAt: now,
-    updatedAt: now,
-    source: 'sw-local-snooze',
-    payload: repushPayload
-  };
-
-  if (userId) {
-    const endpoint = `${REMIND_AGAIN_DB_URL}/users/${encodeURIComponent(userId)}/snoozeQueue.json`;
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(queueItem)
-      });
-      if (res.ok) return;
-      throw new Error(`snoozeQueue write returned ${res.status}`);
-    } catch (err) {
-      // Persist for Background-Sync retry — never open the app.
-      console.warn('[SW] snoozeQueue write failed, queuing for retry:', err?.message || err);
-      await savePendingSnooze({ id: `snooze-${userId}-${now}`, endpoint, payload: queueItem, savedAt: now });
-      if ('sync' in self.registration) {
-        try { await self.registration.sync.register(SNOOZE_SYNC_TAG); } catch (e) { /* next activate flushes */ }
-      }
-      return;
-    }
-  }
-
-  // No userId on the notification (older payload): best-effort hand-off to an
-  // already-open client so it can snooze in-page. Never reopen the app.
   const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
   for (const client of clients) {
     try {
@@ -626,8 +568,8 @@ async function handleLocalRemindAgain(raw, notification, completeUrl, url) {
           taskId: raw.remindAgainTaskId || raw.taskId || '',
           eventId: raw.eventId || '',
           occurrence: raw.remindAgainOccurrence || raw.occurrence || '',
-          title: repushPayload.title,
-          body: repushPayload.body,
+          title: (notification && notification.title) || raw.title || 'תזכורת',
+          body: (notification && notification.body) || raw.body || '',
           minutes
         }
       });
@@ -656,61 +598,58 @@ self.addEventListener('notificationclick', (event) => {
   // Explicitly tie snooze to the actual action ID, so body-clicks (view)
   // correctly open the app instead of snoozing silently.
   const shouldHandleRemindAgain = rawAction === 'remind-again-10';
+  const serverAction = shouldHandleRemindAgain ? 'snooze' : (rawAction === 'complete' ? 'complete' : '');
   event.notification.close();
 
   event.waitUntil((async () => {
     // Opportunistically retry failed snoozes on platforms without Background Sync (like iOS)
     flushPendingSnoozes().catch(() => {});
 
-    if (shouldHandleRemindAgain) {
-      const endpoint = raw.remindAgainEndpoint || '';
-      const token = raw.remindAgainToken || '';
-      const userId = raw.remindAgainUserId || '';
+    if (serverAction) {
+      const endpoint = raw.notificationActionEndpoint || raw.remindAgainEndpoint || '';
+      const token = raw.notificationActionToken || raw.remindAgainToken || '';
+      const userId = raw.notificationActionUserId || raw.remindAgainUserId || '';
       const reminderMinutes = Number.parseInt(raw.remindAgainMinutes, 10) || 10;
 
       if (!endpoint || !token || !userId) {
-        // No server snooze token — record the snooze in Firebase so the cron
-        // re-sends it as a push, without ever opening the app.
-        await handleLocalRemindAgain(raw, event.notification, completeUrl, url);
-        return;
-      }
-
-      const snoozePayload = {
-        token,
-        userId,
-        taskId: raw.remindAgainTaskId || '',
-        subjectId: raw.remindAgainSubjectId || '',
-        occurrence: raw.remindAgainOccurrence || '',
-        minutes: reminderMinutes
-      };
-
-      try {
-        await postSnooze(endpoint, snoozePayload);
-        // Snooze action is background-only: never open app/tab on press.
-        return;
-      } catch (err) {
-        if (err && err.terminal) {
-          // 4xx — token already used or invalid, retrying won't help.
-          console.warn('[SW] Snooze rejected by server:', err.message);
+        if (shouldHandleRemindAgain) {
+          await handoffLocalRemindAgain(raw, event.notification);
           return;
         }
-        // Transient failure — persist and retry via Background Sync if available,
-        // otherwise we'll flush on the next SW activation.
-        console.warn('[SW] Snooze POST failed, queuing for retry:', err?.message || err);
-        await savePendingSnooze({
-          id: token,
-          endpoint,
-          payload: snoozePayload,
-          savedAt: Date.now()
-        });
-        if ('sync' in self.registration) {
-          try {
-            await self.registration.sync.register(SNOOZE_SYNC_TAG);
-          } catch (e) {
-            // Background Sync not granted — the next activate will flush.
+        // Legacy completion notifications fall through to the authenticated app.
+      } else {
+        const actionPayload = {
+          token,
+          userId,
+          action: serverAction,
+          minutes: reminderMinutes
+        };
+
+        try {
+          await postNotificationAction(endpoint, actionPayload);
+          // Server actions are background-only: never open an app tab.
+          return;
+        } catch (err) {
+          if (err && err.terminal) {
+            console.warn('[SW] Notification action rejected by server:', err.message);
+            return;
           }
+          console.warn('[SW] Notification action failed, queuing for retry:', err?.message || err);
+          await savePendingSnooze({
+            id: `${serverAction}-${token}`,
+            endpoint,
+            payload: actionPayload,
+            savedAt: Date.now()
+          });
+          if ('sync' in self.registration) {
+            try {
+              await self.registration.sync.register(SNOOZE_SYNC_TAG);
+            } catch (e) {
+              // The next service-worker activation will retry.
+            }
+          }
+          return;
         }
-        return;
       }
     }
 

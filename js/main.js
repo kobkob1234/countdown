@@ -24,28 +24,29 @@
 // ╚══════════════════════════════════════════════════════════════════════════╝
 
 // ============ 1. FIREBASE INITIALIZATION ============
-import { db, ref, set, get, onValue, push, remove, onChildAdded, onChildChanged, onChildRemoved, goOnline, goOffline, eventsRef, getUserTasksRef, getUserSubjectsRef } from "./firebase-config.js";
-import { initAuth } from "./auth.js";
-import { ctx } from "./context.js";
+import { db, ref, set, get, onValue, push, remove, update, onChildAdded, onChildChanged, onChildRemoved, goOnline, goOffline, eventsRef, getUserTasksRef, getUserSubjectsRef } from "./firebase-config.js?v=71";
+import { initAuth } from "./auth.js?v=71";
+import { ctx } from "./context.js?v=71";
 window.ctx = ctx; // Expose globally for auto-cleanup logic
-import { initEvents } from "./events.js";
-import { initTasks } from "./tasks.js";
-import { initCalendar } from "./calendar.js";
-import { createPomodoro } from "./pomodoro.js";
-import { initUi } from "./ui.js";
-import { RECURRENCE_UNIT_LABELS, parseRecurrenceValue, getNextRecurrenceDate, getReminderOccurrences } from "./inline/recurrence.js";
-import { getMessaging, getToken, deleteToken, isSupported as isMessagingSupported } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging.js";
+import { initEvents } from "./events.js?v=71";
+import { initTasks } from "./tasks.js?v=71";
+import { initCalendar } from "./calendar.js?v=71";
+import { createPomodoro } from "./pomodoro.js?v=71";
+import { initUi } from "./ui.js?v=71";
+import { RECURRENCE_UNIT_LABELS, parseRecurrenceValue, getNextRecurrenceDate, getReminderOccurrences } from "./inline/recurrence.js?v=71";
+import { initNotificationHealth } from './notification-health.js?v=71';
 Object.assign(ctx, {
-  db, ref, set, get, onValue, push, remove,
+  db, ref, set, get, onValue, push, remove, update,
   onChildAdded, onChildChanged, onChildRemoved,
   goOnline, goOffline, eventsRef
 });
 
 // ============ 2. USER AUTHENTICATION ============
-const currentUser = initAuth();
+const currentUser = await initAuth();
 const tasksRef = getUserTasksRef(currentUser);
 const subjectsRef = getUserSubjectsRef(currentUser);
 Object.assign(ctx, { currentUser, tasksRef, subjectsRef });
+initNotificationHealth(currentUser);
 
 // ============ 3. GLOBAL CONSTANTS & DOM REFERENCES ============
 const COLORS = ['#667eea', '#f59e0b', '#10b981', '#ec4899', '#8b5cf6', '#06b6d4', '#ef4444', '#84cc16'];
@@ -194,7 +195,7 @@ const LOCAL_SNOOZE_ACTION = 'remind-again-10';
 const LOCAL_SNOOZE_DEFAULT_MINUTES = 10;
 const LOCAL_SNOOZE_TTL_MS = 1000 * 60 * 60 * 24; // drop snoozes not fired within 24h
 const LOCAL_SNOOZE_MAX = 50;
-const REMINDER_CATCHUP_MAX_MS = 1000 * 60 * 30; // 30min catchup window — reminders older than this are stale
+const REMINDER_CATCHUP_MAX_MS = 1000 * 60 * 15; // match the server policy; older reminders are stale
 const REMINDER_CATCHUP_MAX_COUNT = 6; // Limit burst after long inactivity.
 const NOTIFY_CHECK_PERSIST_MS = 5000; // Persist every 5s (was 30s — too long, risk of replay after crash)
 
@@ -364,8 +365,7 @@ Object.assign(ctx, { readCache, writeCache });
 // 1) Generate VAPID keys on your backend, then paste the PUBLIC key here.
 const PUSH_VAPID_PUBLIC_KEY = "BL-m24SrurFUNIQxH7S77r1yYShIiCibpw2CbtK8FwYATHzYiR0kQGKzWilEGRHyRK2jxqRPUR_RJoAVUgrO-24";
 const PUSH_LOCAL_USER_KEY = 'countdown_push_subscription_user';
-const FCM_LOCAL_TOKEN_KEY = 'countdown_fcm_token';
-let fcmMessaging = null;
+const isLocalDevelopmentHost = ['localhost', '127.0.0.1'].includes(location.hostname);
 
 const isPushSupported = () => (
   window.isSecureContext &&
@@ -399,6 +399,7 @@ function waitForServiceWorkerReady(timeoutMs = 3000) {
 
 async function ensurePushRegistration() {
   if (!('serviceWorker' in navigator)) return null;
+  if (isLocalDevelopmentHost) return null;
   const existing = await getPushRegistration();
   if (existing) return existing;
   const reg = await navigator.serviceWorker.register('./service-worker.js', { scope: './' });
@@ -474,9 +475,12 @@ async function savePushSubscriptionForUser(userId, subscription) {
   if (!subscription) { console.warn('[Push] Save failed: no subscription'); return; }
   const key = await sha256Base64Url(subscription.endpoint);
   const payload = {
+    schemaVersion: 1,
     sub: subscription.toJSON(),
     ua: navigator.userAgent,
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    lastCheckInAt: Date.now()
   };
 
   // Log for debugging mobile issues
@@ -505,54 +509,6 @@ async function removePushSubscriptionForUser(userId, subscription) {
   const key = await sha256Base64Url(subscription.endpoint);
   await remove(ref(db, `users/${userId}/pushSubscriptions/${key}`));
 }
-
-async function initFCMMessaging() {
-  if (fcmMessaging) return fcmMessaging;
-  try {
-    const supported = await isMessagingSupported();
-    if (!supported) return null;
-    fcmMessaging = getMessaging();
-    return fcmMessaging;
-  } catch (e) {
-    console.warn('[FCM] Init failed:', e);
-    return null;
-  }
-}
-
-async function getFCMToken() {
-  try {
-    const messaging = await initFCMMessaging();
-    if (!messaging) return null;
-    const reg = await ensurePushRegistration();
-    if (!reg) return null;
-    const token = await getToken(messaging, {
-      vapidKey: PUSH_VAPID_PUBLIC_KEY,
-      serviceWorkerRegistration: reg
-    });
-    return token || null;
-  } catch (e) {
-    console.warn('[FCM] getToken failed:', e);
-    return null;
-  }
-}
-
-async function saveFCMTokenForUser(userId, token) {
-  if (!userId || !token) return;
-  const payload = {
-    ua: navigator.userAgent,
-    createdAt: Date.now()
-  };
-  await set(ref(db, `users/${userId}/fcmTokens/${token}`), payload);
-  localStorage.setItem(FCM_LOCAL_TOKEN_KEY, token);
-}
-
-async function removeFCMTokenForUser(userId, token) {
-  if (!userId || !token) return;
-  await remove(ref(db, `users/${userId}/fcmTokens/${token}`));
-  localStorage.removeItem(FCM_LOCAL_TOKEN_KEY);
-}
-
-const hasFCMToken = () => !!localStorage.getItem(FCM_LOCAL_TOKEN_KEY);
 
 // Fix #5: Check for pending subscriptions saved by SW when no windows were open
 async function syncPendingSubscriptionFromIndexedDB() {
@@ -596,7 +552,9 @@ async function syncPendingSubscriptionFromIndexedDB() {
       const payload = {
         sub: subJson,
         ua: navigator.userAgent,
-        createdAt: Date.now()
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        lastCheckInAt: Date.now()
       };
 
       // Sync to Firebase using the outer Firebase 'db' reference
@@ -646,11 +604,6 @@ async function syncExistingSubscriptionToCurrentUser() {
       }
     }
 
-    const localFcmToken = localStorage.getItem(FCM_LOCAL_TOKEN_KEY);
-    if (localFcmToken) {
-      await saveFCMTokenForUser(currentUser, localFcmToken).catch(() => { });
-    }
-
     if (!sub) return;
     const prevUser = localStorage.getItem(PUSH_LOCAL_USER_KEY);
     if (prevUser && prevUser !== currentUser) {
@@ -669,7 +622,7 @@ async function refreshNotifyButton() {
   if (!notifyBtn) return;
   if (!("Notification" in window)) {
     notifyBtn.textContent = "🔕";
-    notifyBtn.title = "Notifications are not supported in this browser";
+    notifyBtn.title = "הדפדפן אינו תומך בהתראות";
     notifyBtn.disabled = true;
     notifyBtn.setAttribute('aria-disabled', 'true');
     notifyBtn.classList.remove('notify-enabled');
@@ -677,7 +630,7 @@ async function refreshNotifyButton() {
   }
   if (!window.isSecureContext) {
     notifyBtn.textContent = "🔒";
-    notifyBtn.title = "Notifications require HTTPS (or localhost)";
+    notifyBtn.title = "התראות דורשות חיבור מאובטח";
     notifyBtn.disabled = true;
     notifyBtn.setAttribute('aria-disabled', 'true');
     notifyBtn.classList.remove('notify-enabled');
@@ -698,7 +651,7 @@ async function refreshNotifyButton() {
   const perm = Notification.permission;
   if (perm === 'denied') {
     notifyBtn.textContent = "🔕";
-    notifyBtn.title = "Notifications blocked (enable in browser settings)";
+    notifyBtn.title = "ההתראות חסומות בהגדרות הדפדפן";
     notifyBtn.classList.remove('notify-enabled');
     return;
   }
@@ -707,11 +660,10 @@ async function refreshNotifyButton() {
     try {
       const reg = await getPushRegistration();
       const sub = reg ? await reg.pushManager.getSubscription() : null;
-      const hasFcm = hasFCMToken();
-      if ((sub || hasFcm) && perm === 'granted') {
+      if (sub && perm === 'granted') {
         // PUSH ENABLED - show distinct active state
         notifyBtn.innerHTML = '<span class="icon" style="font-size:16px;vertical-align:middle">notifications</span>';
-        notifyBtn.title = `Push enabled for "${currentUser}" (works when closed) - click to disable`;
+        notifyBtn.title = `התראות פעילות לפרופיל ${currentUser}. לחיצה להשבתה`;
         notifyBtn.setAttribute('aria-pressed', 'true');
         notifyBtn.classList.add('notify-enabled');
         return;
@@ -720,8 +672,8 @@ async function refreshNotifyButton() {
     // Push supported but not subscribed
     notifyBtn.textContent = "🔕";
     notifyBtn.title = perm === 'granted'
-      ? "Click to enable push (works when closed)"
-      : "Click to enable notifications";
+      ? "לחיצה להפעלת התראות גם כשהיישום סגור"
+      : "לחיצה להפעלת התראות";
     notifyBtn.setAttribute('aria-pressed', 'false');
     notifyBtn.classList.remove('notify-enabled');
     return;
@@ -730,12 +682,12 @@ async function refreshNotifyButton() {
   // No push support - basic notifications
   if (perm === 'granted') {
     notifyBtn.innerHTML = '<span class="icon" style="font-size:16px;vertical-align:middle">notifications</span>';
-    notifyBtn.title = "Notifications enabled (only while app is open)";
+    notifyBtn.title = "התראות פעילות כשהיישום פתוח";
     notifyBtn.setAttribute('aria-pressed', 'true');
     notifyBtn.classList.add('notify-enabled');
   } else {
     notifyBtn.textContent = "🔕";
-    notifyBtn.title = "Click to enable notifications";
+    notifyBtn.title = "לחיצה להפעלת התראות";
     notifyBtn.setAttribute('aria-pressed', 'false');
     notifyBtn.classList.remove('notify-enabled');
   }
@@ -743,11 +695,11 @@ async function refreshNotifyButton() {
 
 async function toggleNotificationsFromUser() {
   if (!("Notification" in window)) {
-    alert("Notifications aren't supported in this browser.");
+    alert("הדפדפן הזה אינו תומך בהתראות.");
     return;
   }
   if (!window.isSecureContext) {
-    alert("Notifications require HTTPS (GitHub Pages is OK) or localhost.");
+    alert("התראות דורשות חיבור HTTPS מאובטח.");
     return;
   }
   if (isIOS() && !isStandalone()) {
@@ -755,7 +707,7 @@ async function toggleNotificationsFromUser() {
     return;
   }
   if (Notification.permission === 'denied') {
-    alert("Notifications are blocked for this site. Enable them in browser/OS settings and reload.");
+    alert("ההתראות חסומות. יש לאפשר אותן בהגדרות הדפדפן או המכשיר ולרענן.");
     return;
   }
 
@@ -767,13 +719,13 @@ async function toggleNotificationsFromUser() {
     await refreshNotifyButton();
     // User dismissed the permission dialog (didn't explicitly deny)
     if (perm === 'default' && typeof showToast === 'function') {
-      showToast('Permission dismissed – tap the bell again when ready.');
+      showToast('בקשת ההרשאה נסגרה. אפשר ללחוץ שוב על הפעמון כשתרצו.');
     }
     return;
   }
 
   if (!isPushSupported()) {
-    showSystemNotification("Notifications enabled", { body: "You’ll get reminders while this app is open.", requireInteraction: false }).catch(() => { });
+    showSystemNotification("ההתראות הופעלו", { body: "תזכורות יוצגו כל עוד היישום פתוח.", requireInteraction: false }).catch(() => { });
     await refreshNotifyButton();
     return;
   }
@@ -786,8 +738,7 @@ async function toggleNotificationsFromUser() {
 
   const reg = await ensurePushRegistration();
   const existing = await reg.pushManager.getSubscription();
-  const existingFcmToken = localStorage.getItem(FCM_LOCAL_TOKEN_KEY);
-  if (existing || existingFcmToken) {
+  if (existing) {
     const ok = confirm(`Push is enabled for "${currentUser}".\n\nDisable it on this device?`);
     if (!ok) return;
     if (existing) {
@@ -795,15 +746,6 @@ async function toggleNotificationsFromUser() {
       await existing.unsubscribe().catch(() => { });
     }
     localStorage.removeItem(PUSH_LOCAL_USER_KEY);
-    if (existingFcmToken) {
-      await removeFCMTokenForUser(currentUser, existingFcmToken).catch(() => { });
-      try {
-        const messaging = await initFCMMessaging();
-        if (messaging) await deleteToken(messaging);
-      } catch (e) {
-        console.warn('[FCM] deleteToken failed:', e);
-      }
-    }
     await refreshNotifyButton();
     return;
   }
@@ -814,11 +756,7 @@ async function toggleNotificationsFromUser() {
     sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appServerKey });
     await savePushSubscriptionForUser(currentUser, sub);
     localStorage.setItem(PUSH_LOCAL_USER_KEY, currentUser);
-    const fcmToken = await getFCMToken();
-    if (fcmToken) {
-      await saveFCMTokenForUser(currentUser, fcmToken);
-    }
-    showSystemNotification("Push enabled", { body: `Push is enabled for "${currentUser}".`, requireInteraction: false }).catch(() => { });
+    showSystemNotification("התראות Push הופעלו", { body: `ההתראות פעילות לפרופיל ${currentUser}.`, requireInteraction: false }).catch(() => { });
 
     // Verify sync completed successfully with a short delay
     // This ensures subscription persists to Firebase before user closes app
@@ -833,7 +771,7 @@ async function toggleNotificationsFromUser() {
   } catch (e) {
     console.warn('[Push] subscribe/save failed:', e);
     try { if (sub) await sub.unsubscribe(); } catch { }
-    alert("Failed to enable push notifications. Check connection and try again.");
+    alert("הפעלת ההתראות נכשלה. בדקו את החיבור ונסו שוב.");
   }
   await refreshNotifyButton();
 }
@@ -871,17 +809,17 @@ window.testNotification = async function () {
     console.error('Notification permission not granted:', Notification.permission);
     return 'Permission: ' + Notification.permission;
   }
-  const ok = await showSystemNotification("Test Notification", {
-    body: "If you see this, notifications are working!",
+  const ok = await showSystemNotification("בדיקת התראות", {
+    body: "אם ההודעה מוצגת, ההתראות פועלות.",
     tag: 'test-notification',
     requireInteraction: true,
     renotify: true
   });
   if (ok) {
     console.log('Test notification sent');
-    return 'Success - check your notifications!';
+    return 'הבדיקה נשלחה בהצלחה';
   }
-  return 'Error: could not send notification (check browser support + permissions)';
+  return 'לא ניתן לשלוח התראה; בדקו תמיכה והרשאה';
 };
 console.log('[App] To test notifications, run: testNotification()');
 
@@ -1243,13 +1181,13 @@ function formatDate(iso) {
 function formatReminderOffset(minutes) {
   if (minutes >= 1440) {
     const days = Math.round(minutes / 1440);
-    return days === 1 ? '1 day' : `${days} days`;
+    return days === 1 ? 'יום' : `${days} ימים`;
   }
   if (minutes >= 60) {
     const hours = Math.round(minutes / 60);
-    return hours === 1 ? '1 hour' : `${hours} hours`;
+    return hours === 1 ? 'שעה' : `${hours} שעות`;
   }
-  return minutes === 1 ? '1 minute' : `${minutes} minutes`;
+  return minutes === 1 ? 'דקה' : `${minutes} דקות`;
 }
 Object.assign(ctx, { formatDate, formatReminderOffset });
 
@@ -1404,7 +1342,7 @@ function cancelEdit() {
   eventDate.value = "";
   eventNotes.value = "";
   setReminderUIFromMinutes(0);
-  addBtn.textContent = "Add Event";
+  addBtn.textContent = "הוספת אירוע";
   cancelBtn.style.display = "none";
   clearBtn.style.display = "block";
   inputPanel.classList.remove("editing");
@@ -1518,10 +1456,10 @@ function render() {
     timer.className = "timer";
 
     const units = [
-      { key: 's', label: 'Sec' },
-      { key: 'm', label: 'Min' },
-      { key: 'h', label: 'Hrs' },
-      { key: 'd', label: 'Days' }
+      { key: 's', label: 'שניות' },
+      { key: 'm', label: 'דקות' },
+      { key: 'h', label: 'שעות' },
+      { key: 'd', label: 'ימים' }
     ];
 
     units.forEach(({ key, label }) => {
@@ -1544,23 +1482,23 @@ function render() {
 
     const badge = document.createElement("span");
     badge.className = `badge ${t.ended ? 'badge-ended' : 'badge-upcoming'}`;
-    badge.textContent = t.ended ? 'Ended' : 'Upcoming';
+    badge.textContent = t.ended ? 'הסתיים' : 'בקרוב';
 
     const starBtn = document.createElement("button");
     starBtn.className = `star-btn ${evt.highlighted ? 'active' : ''}`;
-    starBtn.setAttribute("aria-label", "Highlight event");
+    starBtn.setAttribute("aria-label", "הדגשת האירוע");
     starBtn.innerHTML = '<span class="icon" style="font-size:18px">star</span>';
 
     const pinBtn = document.createElement("button");
     pinBtn.className = `pin-btn ${evt.pinned ? 'pinned' : ''}`;
-    pinBtn.setAttribute("aria-label", evt.pinned ? "Unpin event" : "Pin event");
-    pinBtn.title = evt.pinned ? "Unpin" : "Pin to top";
+    pinBtn.setAttribute("aria-label", evt.pinned ? "ביטול הצמדת האירוע" : "הצמדת האירוע");
+    pinBtn.title = evt.pinned ? "ביטול הצמדה" : "הצמדה למעלה";
     pinBtn.innerHTML = '<span class="icon" style="font-size:18px;vertical-align:middle">push_pin</span>';
 
     const editBtn = document.createElement("button");
     editBtn.className = "edit-btn";
-    editBtn.setAttribute("aria-label", "Edit event");
-    editBtn.title = "Edit";
+    editBtn.setAttribute("aria-label", "עריכת האירוע");
+    editBtn.title = "עריכה";
     editBtn.innerHTML = '<span class="icon" style="font-size:18px">edit</span>';
 
     // Reminder button with dropdown
@@ -1569,7 +1507,7 @@ function render() {
 
     const reminderBtn = document.createElement("button");
     reminderBtn.className = `reminder-btn ${evt.reminder ? 'has-reminder' : ''}`;
-    reminderBtn.setAttribute("aria-label", "Set reminder");
+    reminderBtn.setAttribute("aria-label", "הגדרת תזכורת");
     reminderBtn.title = evt.reminder ? `תזכורת ${evt.reminder} דקות לפני` : "הגדר תזכורת";
     reminderBtn.innerHTML = '<span class="icon" style="font-size:16px;vertical-align:middle">notifications</span>';
 
@@ -1610,7 +1548,7 @@ function render() {
 
     const deleteBtn = document.createElement("button");
     deleteBtn.className = "delete-btn";
-    deleteBtn.setAttribute("aria-label", "Delete event");
+    deleteBtn.setAttribute("aria-label", "מחיקת האירוע");
     deleteBtn.innerHTML = '<span class="icon" style="font-size:18px">close</span>';
 
     const actions = document.createElement("div");
@@ -1815,7 +1753,7 @@ function tick() {
     ref.sEl.textContent = String(s).padStart(2, '0');
 
     ref.badge.className = `badge ${ended ? 'badge-ended' : 'badge-upcoming'}`;
-    ref.badge.textContent = ended ? 'Ended' : 'Upcoming';
+    ref.badge.textContent = ended ? 'הסתיים' : 'בקרוב';
   });
 
   const nowMs = now;
@@ -1974,14 +1912,14 @@ const isEditableTarget = (el) => {
 ctx.isEditableTarget = isEditableTarget;
 
 // ============ 5. CONFETTI ANIMATION (extracted to js/inline/confetti.js) ============
-import { createConfetti } from './inline/confetti.js';
+import { createConfetti } from './inline/confetti.js?v=71';
 
 // ============ 6-7. UNDO/REDO + KEYBOARD NAV (extracted to js/inline/undo-redo-keyboard.js) ============
-import { initUndoRedoKeyboard } from './inline/undo-redo-keyboard.js';
+import { initUndoRedoKeyboard } from './inline/undo-redo-keyboard.js?v=71';
 initUndoRedoKeyboard();
 
 // ============ 8. CONTEXT MENUS (extracted to js/inline/context-menus.js) ============
-import { initContextMenus } from './inline/context-menus.js';
+import { initContextMenus } from './inline/context-menus.js?v=71';
 initContextMenus();
 
 eventList.onclick = e => {
@@ -4237,7 +4175,7 @@ async function triggerTaskAlert(task, occurrenceIso = null) {
 // ============================================
 // Local "Remind me in 10 minutes" snooze
 // Re-fires an in-app notification after a delay while the PWA is open/active.
-// (Server push handles snooze-while-closed via api/remind-again.js + cron.)
+// (Server push handles snooze-while-closed via notification-action + cron.)
 // ============================================
 
 // Persistent (Service Worker) notifications reliably show up to 2 actions.
@@ -4252,7 +4190,7 @@ function buildLocalSnoozeData(kind, { refId = '', title = '', body = '', minutes
   return {
     localRemindAgain: true,
     remindKind: kind === 'event' ? 'event' : 'task',
-    // The SW needs the user id to record the snooze in Firebase (no app reopen).
+    // The SW needs the user id to route the one-time server action safely.
     remindAgainUserId: String(currentUser || ''),
     taskId: kind === 'event' ? '' : String(refId || ''),
     eventId: kind === 'event' ? String(refId || '') : '',
@@ -4539,7 +4477,7 @@ if (duplicateTaskBtn) {
 }
 
 // Save task
-saveTaskBtn.onclick = () => {
+saveTaskBtn.onclick = async () => {
   if (!editingTaskId || !editingTask) return;
 
   const oldSubjectId = editingTask.subject;
@@ -4599,19 +4537,18 @@ saveTaskBtn.onclick = () => {
   const { id, isShared, ...cleanTask } = editingTask;
 
   if (wasShared !== willBeShared && oldSubjectId !== newSubjectId) {
-    // Moving between own and shared - delete from old, create in new
-    if (wasShared) {
-      remove(ref(db, `sharedSubjects/${oldSubjectId}/tasks/${editingTaskId}`));
-    } else {
-      remove(ref(db, `users/${currentUser}/tasks/${editingTaskId}`));
-    }
-
-    if (willBeShared) {
-      const newTaskRef = push(ref(db, `sharedSubjects/${newSubjectId}/tasks`));
-      set(newTaskRef, cleanTask);
-    } else {
-      const newTaskRef = push(tasksRef);
-      set(newTaskRef, cleanTask);
+    const oldPath = wasShared
+      ? `sharedSubjects/${oldSubjectId}/tasks/${editingTaskId}`
+      : `users/${currentUser}/tasks/${editingTaskId}`;
+    const newPath = willBeShared
+      ? `sharedSubjects/${newSubjectId}/tasks/${editingTaskId}`
+      : `users/${currentUser}/tasks/${editingTaskId}`;
+    try {
+      await update(ref(db), { [oldPath]: null, [newPath]: cleanTask });
+    } catch (error) {
+      console.error('[Tasks] Atomic move failed:', error);
+      alert('העברת המשימה נכשלה. לא בוצע שינוי חלקי.');
+      return;
     }
   } else {
     // Same type - just update in place
@@ -4880,7 +4817,7 @@ function updateSmartViewCounts() {
 }
 
 // ============ 12. TASK CALENDAR (extracted to js/inline/task-calendar.js) ============
-import { initTaskCalendar } from './inline/task-calendar.js';
+import { initTaskCalendar } from './inline/task-calendar.js?v=71';
 initTaskCalendar();
 
 // ============ SIDEBAR SUBJECTS RENDERING ============
@@ -5657,21 +5594,21 @@ saveSubjectBtn.onclick = async () => {
           // Convert from own to shared - move tasks
           const subjectTasks = tasks.filter(t => t.subject === editingSubjectId);
 
-          // Create in shared location
+          // Create in shared location and move every task atomically.
           const newSharedRef = push(ref(db, 'sharedSubjects'));
           const newSharedId = newSharedRef.key;
-          await set(newSharedRef, sharedSubjectData);
-
-          // Move tasks to shared location
+          const movedTasks = {};
+          const movePatch = {
+            [`users/${currentUser}/subjects/${editingSubjectId}`]: null
+          };
           for (const task of subjectTasks) {
             const { id, isOwn, ...taskData } = task;
             taskData.subject = newSharedId;
-            await set(ref(db, `sharedSubjects/${newSharedId}/tasks/${id}`), taskData);
-            await remove(ref(db, `users/${currentUser}/tasks/${id}`));
+            movedTasks[id] = taskData;
+            movePatch[`users/${currentUser}/tasks/${id}`] = null;
           }
-
-          // Delete from own subjects
-          await remove(ref(db, `users/${currentUser}/subjects/${editingSubjectId}`));
+          movePatch[`sharedSubjects/${newSharedId}`] = { ...sharedSubjectData, tasks: movedTasks };
+          await update(ref(db), movePatch);
         }
       } else {
         // Create new shared subject
@@ -5699,20 +5636,19 @@ saveSubjectBtn.onclick = async () => {
           // Convert from shared to own - move tasks back
           const subjectTasks = tasks.filter(t => t.subject === editingSubjectId);
 
-          // Create in own location
+          // Create in own location and move every task atomically.
           const newOwnRef = push(subjectsRef);
           const newOwnId = newOwnRef.key;
-          await set(newOwnRef, subjectData);
-
-          // Move tasks to own location
+          const movePatch = {
+            [`users/${currentUser}/subjects/${newOwnId}`]: subjectData,
+            [`sharedSubjects/${editingSubjectId}`]: null
+          };
           for (const task of subjectTasks) {
             const { id, isShared, ...taskData } = task;
             taskData.subject = newOwnId;
-            await set(ref(db, `users/${currentUser}/tasks/${id}`), taskData);
+            movePatch[`users/${currentUser}/tasks/${id}`] = taskData;
           }
-
-          // Delete shared subject
-          await remove(ref(db, `sharedSubjects/${editingSubjectId}`));
+          await update(ref(db), movePatch);
         } else {
           // Update existing own subject
           await set(ref(db, `users/${currentUser}/subjects/${editingSubjectId}`), subjectData);
@@ -5825,7 +5761,7 @@ openTaskEditModal = function (taskId) {
 };
 
 // ============ 13. NATURAL LANGUAGE PARSING (extracted to js/inline/nlp-parsing.js) ============
-import { parseNaturalLanguage, findBestSubjectMatch, normalizeForComparison } from './inline/nlp-parsing.js';
+import { parseNaturalLanguage, findBestSubjectMatch, normalizeForComparison } from './inline/nlp-parsing.js?v=71';
 
 
 // Smart quick add with natural language + Enter to add
@@ -5926,14 +5862,14 @@ Pomodoro.init();
 startTaskReminderTicker();
 
 // ============ DAILY REMINDER (extracted to js/inline/daily-reminder.js) ============
-import { initDailyReminder } from './inline/daily-reminder.js';
+import { initDailyReminder } from './inline/daily-reminder.js?v=71';
 initDailyReminder();
 
 // ============ INITIALIZE SMART VIEWS ============
 setupSmartViewsHandlers();
 
 // ============ 14. DAILY PLANNER (extracted to js/inline/daily-planner.js) ============
-import { initDailyPlanner } from './inline/daily-planner.js';
+import { initDailyPlanner } from './inline/daily-planner.js?v=71';
 const DailyPlanner = initDailyPlanner();
 window.DailyPlanner = DailyPlanner;
 
@@ -6177,11 +6113,10 @@ if (urlParams.get('remindAgain')) {
 }
 
 if ('serviceWorker' in navigator) {
+  const updateBanner = document.getElementById('updateBanner');
   navigator.serviceWorker.addEventListener('message', (event) => {
-    // Auto-reload when service worker updates (no manual cache clear needed)
-    if (event.data?.type === 'sw-updated') {
-      console.log('[App] New version available, reloading...');
-      window.location.reload();
+    if (event.data?.type === 'sw-update-available') {
+      updateBanner?.classList.remove('hidden');
       return;
     }
     if (event.data?.type === 'pushsubscriptionchange') {
@@ -6237,9 +6172,9 @@ if ('serviceWorker' in navigator) {
 }
 
 // ── Extracted inline modules ──────────────────────────────────────────────
-import { initPwaInstall } from './inline/pwa-install.js';
-import { initMobileNav } from './inline/mobile-nav.js';
-import { initPullToRefresh } from './inline/pull-to-refresh.js';
+import { initPwaInstall } from './inline/pwa-install.js?v=71';
+import { initMobileNav } from './inline/mobile-nav.js?v=71';
+import { initPullToRefresh } from './inline/pull-to-refresh.js?v=71';
 
 initPwaInstall();
 initMobileNav();
